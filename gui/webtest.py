@@ -38,8 +38,9 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 GEN = Path(__file__).resolve().parent.parent / "generated"
-CA_DIR = GEN / "ca"  # protected folder (owner + SYSTEM ACL): root CA + subordinate CA
-ROOT_CRT, ROOT_KEY = CA_DIR / "upstream-ca.crt", CA_DIR / "upstream-ca.key"
+CA_DIR = GEN / "ca"  # protected folder (owner + SYSTEM ACL): imported subordinate CA + external root bundle
+ROOT_CRT = CA_DIR / "trust-bundle.pem"  # EXTERNAL root CA (imported trust anchor - never generated here)
+CHAIN_PEM = CA_DIR / "ca-chain.pem"      # subordinate CA + any intermediates
 SUB_CRT, SUB_KEY = CA_DIR / "sub-ca.crt", CA_DIR / "sub-ca.key"
 CERTS_ROOT = GEN / "certificates"  # one new sub-folder per issued leaf certificate: <CN>_<YYYYmmdd-HHMMSS>
 CURRENT_PTR = CERTS_ROOT / "CURRENT"  # name of the active leaf folder (used by steps 5-7)
@@ -88,8 +89,9 @@ def _load_initial() -> None:
 
 def _load_issuer():
     """Subordinate (issuing) CA cert + key, and the root CA cert."""
-    if not (ROOT_CRT.exists() and SUB_CRT.exists() and SUB_KEY.exists()):
-        raise FileNotFoundError("Root / subordinate CA not found - click '1. Create Root CA + SPIRE Config' first.")
+    if not (ROOT_CRT.exists() and SUB_CRT.exists() and SUB_KEY.exists() and CHAIN_PEM.exists()):
+        raise FileNotFoundError("No imported subordinate CA - run '1a. Create CA Key + CSR', have an external CA sign it, "
+                                "then '1b. Import Signed CA'. (Self-signed certificates are not allowed.)")
     root_cert = x509.load_pem_x509_certificate(ROOT_CRT.read_bytes())
     sub_cert = x509.load_pem_x509_certificate(SUB_CRT.read_bytes())
     sub_key = serialization.load_pem_private_key(SUB_KEY.read_bytes(), password=None)
@@ -148,7 +150,7 @@ def generate_cert_files(common_name: str = "localhost", key_type: str = "ec-p256
     paths["key"].write_bytes(key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     paths["csr"].write_bytes(csr.public_bytes(pem))
     paths["crt"].write_bytes(cert.public_bytes(pem))
-    paths["chain"].write_bytes(cert.public_bytes(pem) + sub_cert.public_bytes(pem))  # server sends leaf + issuing CA
+    paths["chain"].write_bytes(cert.public_bytes(pem) + CHAIN_PEM.read_bytes())  # leaf + sub CA + intermediates
 
     token = secrets.token_urlsafe(32)  # 256 bits of randomness
     paths["token"].write_text(token + "\n", newline="\n")
@@ -176,8 +178,9 @@ def validate_cert_files() -> list[Result]:
               f"missing: {', '.join(missing)}" if missing else f"{len(FILES)} files in {FILES['crt'].parent.name}"))
     if missing:
         return r
-    root_cert = x509.load_pem_x509_certificate(ROOT_CRT.read_bytes())
-    sub_cert = x509.load_pem_x509_certificate(SUB_CRT.read_bytes())
+    root_cert = x509.load_pem_x509_certificates(ROOT_CRT.read_bytes())[0]
+    chain = x509.load_pem_x509_certificates(CHAIN_PEM.read_bytes())  # sub CA first, then intermediates
+    sub_cert = chain[0]
     key = serialization.load_pem_private_key(FILES["key"].read_bytes(), password=None)
     csr = x509.load_pem_x509_csr(FILES["csr"].read_bytes())
     cert = x509.load_pem_x509_certificate(FILES["crt"].read_bytes())
@@ -188,11 +191,13 @@ def validate_cert_files() -> list[Result]:
     r.append(("Certificate public key matches private key", pub(cert.public_key()) == pub(key.public_key()), ""))
     r.append(("Certificate issuer = subordinate CA subject", cert.issuer == sub_cert.subject, cert.issuer.rfc4514_string()))
     try:
-        cert.verify_directly_issued_by(sub_cert)
-        sub_cert.verify_directly_issued_by(root_cert)
-        r.append(("Chain verifies: leaf <- subordinate CA <- root CA", True, "chain of trust OK"))
+        links = [cert, *chain, root_cert]
+        for child, parent in zip(links, links[1:]):
+            child.verify_directly_issued_by(parent)
+        r.append(("Chain verifies: leaf <- subordinate CA <- external root", True, f"{len(links)} certificates"))
     except Exception as exc:  # noqa: BLE001
-        r.append(("Chain verifies: leaf <- subordinate CA <- root CA", False, str(exc)))
+        r.append(("Chain verifies: leaf <- subordinate CA <- external root", False, str(exc)))
+    r.append(("Leaf certificate is NOT self-signed (policy)", cert.issuer != cert.subject, cert.issuer.rfc4514_string()))
     sans = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     dns_names = sans.get_values_for_type(x509.DNSName)
     ok_san = HOST in dns_names and "localhost" in dns_names and ipaddress.ip_address("127.0.0.1") in sans.get_values_for_type(x509.IPAddress)
@@ -217,7 +222,7 @@ def validate_cert_files() -> list[Result]:
         if hashlib.sha256((FILES["crt"].parent / name).read_bytes()).hexdigest() != digest:
             bad.append(name)
     r.append(("SHA-256 manifest integrity", not bad, f"changed: {', '.join(bad)}" if bad else "all files unchanged"))
-    r.append(("CA keys are not in the leaf folder", not any(FILES["crt"].parent.glob("*ca*.key")), "root/sub CA stay in generated\\ca"))
+    r.append(("CA keys are not in the leaf folder", not any(FILES["crt"].parent.glob("*ca*.key")), "CA files stay in generated\\ca"))
     return r
 
 

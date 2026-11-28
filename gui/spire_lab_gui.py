@@ -112,7 +112,7 @@ class LabGui(tk.Tk):
                 row=row, column=col + 1, sticky="we", pady=2)
             self.vars[key] = var
 
-        section(0, "Root CA subject (RFC 5280)")
+        section(0, "Subordinate (issuing) CA subject - goes into the CSR (RFC 5280)")
         entry(1, 0, "Common Name (CN)*", "common_name", d.common_name)
         entry(1, 2, "Organization (O)*", "organization", d.organization)
         entry(2, 0, "Org Unit (OU)", "org_unit", d.org_unit)
@@ -120,10 +120,9 @@ class LabGui(tk.Tk):
         entry(3, 0, "State (ST)", "state", d.state)
         entry(3, 2, "City (L)", "locality", d.locality)
 
-        section(4, "Root CA key (NIST SP 800-131A / 800-57, FIPS 186-5)")
+        section(4, "Subordinate CA key + CSR signature (NIST SP 800-131A / 800-57, FIPS 186-5) - validity is set by the signing CA")
         combo(5, 0, "Algorithm / key size*", "root_algorithm", list(g.ROOT_ALGORITHMS), d.root_algorithm)
         combo(5, 2, "Signature hash*", "signature_hash", list(g.HASHES), d.signature_hash)
-        entry(6, 0, "Validity length (days)*", "root_validity_days", d.root_validity_days, width=8)
         entry(6, 2, "Key backup passphrase", "backup_passphrase", "", show="*")
         ttk.Label(form, text="min 12 chars; writes an AES-256 encrypted backup", foreground="gray").grid(
             row=7, column=3, sticky="w")
@@ -158,24 +157,31 @@ class LabGui(tk.Tk):
                     self.web_btn = b
             return row
 
-        panel("A.  SPIRE workload identity on Kubernetes  (steps 1-3)",
-              "Step 1 creates your ROOT CA - the top of the trust chain - plus the SPIRE settings. SPIRE then uses that "
-              "root to give each service an automatic, 1-hour certificate (SVID) inside Kubernetes, and services talk over mTLS.",
+        panel("A.  Certificate authority + SPIRE workload identity on Kubernetes  (steps 1-3)",
+              "NO SELF-SIGNED CERTIFICATES: step 1a creates the subordinate (issuing) CA key + CSR; an external / enterprise "
+              "CA signs it; 1b imports the signed CA and its chain; 1c builds the SPIRE settings. SPIRE then gives each "
+              "service an automatic, 1-hour certificate (SVID) inside Kubernetes, and services talk over mTLS.",
               "#1F3864",
-              (("1. Create Root CA + SPIRE Config", self.on_generate,
-                "Checks the form against the standards, creates the ROOT CA (CA certificate + key, years of validity) "
-                "and the SPIRE/Kubernetes files. Run this first - steps 4-7 also use this root CA."),
+              (("1a. Create CA Key + CSR", self.on_create_csr,
+                "Checks the form against the standards and creates the subordinate CA private key + CSR in the protected "
+                "generated\\ca folder. Send generated\\ca\\sub-ca.csr to your external/enterprise CA for signing."),
+               ("1b. Import Signed CA", self.on_import_ca,
+                "Import the signed subordinate CA certificate and its chain up to the external root. Rejected if it is "
+                "self-signed, does not match the 1a key, is not a CA, or the chain does not verify."),
+               ("1c. Create SPIRE Config", self.on_generate,
+                "Builds the SPIRE/Kubernetes files using the imported subordinate CA as SPIRE's upstream authority and the "
+                "external root as the trust bundle. Steps 4-7 also issue from this subordinate CA."),
                ("2. Deploy SPIRE (Kubernetes)", lambda: self.run_wsl("scripts/deploy.sh"),
-                "Starts the local Kubernetes cluster in Ubuntu/WSL, deploys SPIRE Server + Agent chained to your root CA, "
+                "Starts the local Kubernetes cluster in Ubuntu/WSL, deploys SPIRE Server + Agent chained to the imported CA, "
                 "registers the workloads and starts the mTLS demo services."),
                ("3. Test SPIRE + mTLS", lambda: self.run_wsl("scripts/test.sh"),
                 "16 checks: SPIRE healthy, automatic 1-hour SVIDs issued and chained to your root, mTLS OK, "
                 "intruder denied (403), rogue workload gets no identity."),
                ("Delete Kubernetes Cluster", lambda: self.run_wsl("scripts/destroy.sh"),
-                "Deletes the Kubernetes cluster and all SPIRE identities. Your root CA files are kept.")))
+                "Deletes the Kubernetes cluster and all SPIRE identities. Your CA files are kept.")))
 
         b_row = panel("B.  Web-server certificate on Windows  (steps 4-7)",
-              "Uses the SUBORDINATE (issuing) CA created in step 1 - itself signed by the root CA - to issue a server "
+              "Uses the SUBORDINATE (issuing) CA imported in step 1b - signed by your external root CA - to issue a server "
               "certificate, the way you request a TLS certificate at work: private key + CSR  ->  certificate (<= 397 days)  "
               "->  installed on an HTTPS web server  ->  tested. Every certificate gets its own new folder named after its "
               "common name; the root and subordinate CA stay in the protected generated\\ca folder.",
@@ -232,14 +238,57 @@ class LabGui(tk.Tk):
 
     # ------------------------------------------------------------------ actions
     def _settings(self) -> g.LabSettings:
-        v = {k: var.get().strip() for k, var in self.vars.items()}
+        fields = set(g.LabSettings.__dataclass_fields__)
+        v = {k: var.get().strip() for k, var in self.vars.items() if k in fields}
         v["backup_passphrase"] = self.vars["backup_passphrase"].get()  # keep spaces
-        for k in ("root_validity_days", "spire_ca_ttl_hours", "svid_ttl_minutes"):
+        for k in ("spire_ca_ttl_hours", "svid_ttl_minutes"):
             try:
                 v[k] = int(v[k])
             except ValueError:
                 raise ValueError(f"{k.replace('_', ' ')} must be a whole number")
         return g.LabSettings(**v)
+
+    def on_create_csr(self) -> None:
+        try:
+            s = self._settings()
+        except ValueError as exc:
+            messagebox.showerror("Invalid input", str(exc))
+            return
+        if g.CA_FILES["crt"].exists() and not messagebox.askyesno(
+                "Replace CA key?", "A signed subordinate CA is already imported. Creating a new key + CSR replaces it, "
+                "and you will need a new signed certificate. Continue?", parent=self):
+            return
+        errors, warnings, csr = g.create_ca_csr(s)
+        self.write("=== 1a. Create CA Key + CSR ===\n", "head")
+        for e in errors:
+            self.write(f"[FAIL] {e}\n", "fail")
+        for w in warnings:
+            self.write(f"[WARN] {w}\n", "warn")
+        if errors:
+            self.status.config(text="Fix the errors above", foreground="red")
+            messagebox.showerror("Validation failed", "\n\n".join(errors))
+            return
+        self.write(f"PASS  Subordinate CA key + CSR created (no certificate was generated):\n  {csr}\n"
+                   "NEXT: send sub-ca.csr to your external / enterprise CA (it must issue a CA certificate with "
+                   "basicConstraints CA=TRUE, pathlen 0, keyCertSign), then click '1b. Import Signed CA' with the signed "
+                   "certificate and the chain up to the root.\n", "pass")
+        self.status.config(text="CSR ready - get it signed, then 1b", foreground="green")
+
+    def on_import_ca(self) -> None:
+        cert = filedialog.askopenfilename(parent=self, title="1b. Signed subordinate CA certificate (may include the chain)",
+                                          filetypes=[("Certificates", "*.crt *.cer *.pem *.der"), ("All files", "*.*")])
+        if not cert:
+            return
+        chain = filedialog.askopenfilename(parent=self, title="Optional: chain / root CA file (Cancel if already included)",
+                                           filetypes=[("Certificates", "*.crt *.cer *.pem"), ("All files", "*.*")])
+        try:
+            results = g.import_signed_ca(Path(cert), Path(chain) if chain else None)
+        except Exception as exc:  # noqa: BLE001 - shown to the user
+            messagebox.showerror("Import failed", str(exc))
+            return
+        self._results("1b. Import Signed CA", results)
+        if all(ok for _, ok, _ in results):
+            self.write("NEXT: click '1c. Create SPIRE Config' (and steps 4-7 can now issue server certificates).\n", "pass")
 
     def on_generate(self) -> None:
         try:
@@ -248,7 +297,7 @@ class LabGui(tk.Tk):
             messagebox.showerror("Invalid input", str(exc))
             return
         errors, warnings, out = g.generate(s)
-        self.write("=== 1. Create Root CA + SPIRE Config ===\n", "head")
+        self.write("=== 1c. Create SPIRE Config ===\n", "head")
         for e in errors:
             self.write(f"[FAIL] {e}\n", "fail")
         for w in warnings:
@@ -265,7 +314,7 @@ class LabGui(tk.Tk):
         if self.running:
             return
         if script.endswith("deploy.sh") and not (g.OUT_DIR / "lab.env").exists():
-            messagebox.showwarning("Generate first", "Click '1. Create Root CA + SPIRE Config' before deploying.")
+            messagebox.showwarning("Generate first", "Click '1c. Create SPIRE Config' before deploying.")
             return
         self.running = True
         for b in self.btns:
@@ -461,8 +510,9 @@ class LabGui(tk.Tk):
     def on_decode(self) -> None:
         """Viewer window: decode a certificate or CSR and check its parameters."""
         known = {
-            "Root CA certificate (ca/upstream-ca.crt)": wt.ROOT_CRT,
+            "External root CA - trust anchor (ca/trust-bundle.pem)": wt.ROOT_CRT,
             "Subordinate CA certificate (ca/sub-ca.crt)": wt.SUB_CRT,
+            "Subordinate CA CSR (ca/sub-ca.csr)": g.CA_FILES["csr"],
         }
         for folder in wt.leaf_folders():  # every issued leaf certificate, newest first
             known[f"{folder.name} : server.crt"] = folder / "server.crt"

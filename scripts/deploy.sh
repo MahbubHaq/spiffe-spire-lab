@@ -34,10 +34,10 @@ rm -rf docker/apps && cp -r apps docker/apps
 docker build -q -t spire-lab-tools:local docker
 kind load docker-image spire-lab-tools:local --name spire
 
-echo "== 3. SPIRE server + agent (upstream CA from generated/) =="
+echo "== 3. SPIRE server + agent (upstream = imported subordinate CA, trust bundle = external root) =="
 kubectl apply -f generated/k8s/spire.yaml
 kubectl -n spire create secret generic spire-upstream-ca \
-  --from-file=ca.crt=generated/ca/upstream-ca.crt --from-file=ca.key=generated/ca/upstream-ca.key \
+  --from-file=ca.crt=generated/ca/ca-chain.pem --from-file=ca.key=generated/ca/sub-ca.key --from-file=bundle.crt=generated/ca/trust-bundle.pem \
   --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n spire rollout restart statefulset/spire-server >/dev/null 2>&1 || true
 kubectl -n spire rollout status statefulset/spire-server --timeout=240s

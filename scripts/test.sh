@@ -49,12 +49,12 @@ NB=$(date -d "$(openssl x509 -in "$TMP/svid.pem" -noout -startdate | cut -d= -f2
 NA=$(date -d "$(openssl x509 -in "$TMP/svid.pem" -noout -enddate | cut -d= -f2)" +%s 2>/dev/null || echo 0)
 LIFE=$((NA-NB))
 check "SVID lifetime ~${SVID_TTL_SECONDS}s (got ${LIFE}s)" "[ $LIFE -gt 0 ] && [ $LIFE -le $((SVID_TTL_SECONDS+120)) ]"
-FP=$(openssl x509 -in generated/ca/upstream-ca.crt -noout -fingerprint -sha256 | cut -d= -f2)
+FP=$(openssl x509 -in generated/ca/trust-bundle.pem -noout -fingerprint -sha256 | cut -d= -f2)
 csplit -s -z -f "$TMP/bcert-" "$TMP/bundle.pem" '/-----BEGIN CERTIFICATE-----/' '{*}' 2>/dev/null
 BUNDLE_FPS=$(for f in "$TMP"/bcert-*; do openssl x509 -in "$f" -noout -fingerprint -sha256 | cut -d= -f2; done)
-if echo "$BUNDLE_FPS" | grep -qx "$FP"; then pass "Trust bundle contains the generated upstream root CA"; else fail "Trust bundle contains the generated upstream root CA"; fi
-check "SVID chains to the upstream root (openssl verify)" \
-  "kubectl -n demo exec deploy/mtls-client -c app -- sh -c 'cat /certs/svid.0.pem' | awk 'BEGIN{c=0} /BEGIN/{c++} c>1' > $TMP/inter.pem; openssl verify -CAfile generated/ca/upstream-ca.crt -untrusted $TMP/inter.pem $TMP/svid.pem 2>&1 | grep -q ': OK'"
+if echo "$BUNDLE_FPS" | grep -qx "$FP"; then pass "Trust bundle contains the external root CA"; else fail "Trust bundle contains the external root CA"; fi
+check "SVID chains to the external root (openssl verify)" \
+  "kubectl -n demo exec deploy/mtls-client -c app -- sh -c 'cat /certs/svid.0.pem' | awk 'BEGIN{c=0} /BEGIN/{c++} c>1' > $TMP/inter.pem; openssl verify -CAfile generated/ca/trust-bundle.pem -untrusted $TMP/inter.pem $TMP/svid.pem 2>&1 | grep -q ': OK'"
 
 echo "== mTLS authentication and authorization =="
 check "Authorized client -> server: mTLS OK, HTTP 200" "logs mtls-client | grep -q 'RESULT status=200 client=${CLIENT_ID} server=${SERVER_ID}'"

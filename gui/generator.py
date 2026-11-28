@@ -60,7 +60,7 @@ PRINTABLE_RE = re.compile(r"^[A-Za-z0-9 '()+,\-./:=?]+$")  # X.520 PrintableStri
 @dataclass
 class LabSettings:
     trust_domain: str = "lab.example.org"
-    common_name: str = "SPIFFE Lab Root CA"
+    common_name: str = "SPIFFE Lab Issuing CA"
     organization: str = "SPIFFE Lab"
     org_unit: str = "Secrets and Cryptography"
     country: str = "US"
@@ -111,15 +111,13 @@ def validate(s: LabSettings) -> tuple[list[str], list[str]]:
         e.append(f"{s.root_algorithm}: NIST-standardized, but SPIRE and the TLS libraries in this lab do not "
                  "support post-quantum certificates yet. Recorded as a Q-Day roadmap item - choose ECDSA or RSA.")
     elif fam == "RSA" and size == 2048:
-        w.append("RSA 2048 is acceptable through 2030 (NIST SP 800-57); RSA 3072+ or ECDSA P-384 is recommended for a root.")
+        w.append("RSA 2048 is acceptable through 2030 (NIST SP 800-57); RSA 3072+ or ECDSA P-384 is recommended for a CA.")
 
     if s.signature_hash == "SHA-1" or s.signature_hash not in HASHES:
         e.append("Signature hash must be SHA-256, SHA-384 or SHA-512 (SHA-1 is disallowed by NIST SP 800-131A).")
     elif fam == "EC" and size == "P-384" and s.signature_hash == "SHA-256":
         w.append("ECDSA P-384 is normally paired with SHA-384 for matching security strength (NIST SP 800-57).")
 
-    if not 1 <= s.root_validity_days <= 3650:
-        e.append("Root CA validity must be 1-3650 days (10 years maximum for this lab).")
     if s.spire_ca_key_type not in SPIRE_CA_KEY_TYPES:
         e.append(f"SPIRE CA key type must be one of {', '.join(SPIRE_CA_KEY_TYPES)}.")
     if not 1 <= s.spire_ca_ttl_hours <= 720:
@@ -134,18 +132,23 @@ def validate(s: LabSettings) -> tuple[list[str], list[str]]:
     if s.backup_passphrase and len(s.backup_passphrase) < 12:
         e.append("Backup passphrase must be at least 12 characters.")
     if not s.backup_passphrase:
-        w.append("No backup passphrase: no encrypted (AES-256) backup of the root key will be written.")
+        w.append("No backup passphrase: no encrypted (AES-256) backup of the subordinate CA key will be written.")
     return e, w
 
 
-# --------------------------------------------------------------------------- root CA
-def _make_root(s: LabSettings):
-    fam, size = ROOT_ALGORITHMS[s.root_algorithm]
-    if fam == "RSA":
-        key = rsa.generate_private_key(public_exponent=65537, key_size=size)
-    else:
-        key = ec.generate_private_key(ec.SECP256R1() if size == "P-256" else ec.SECP384R1())
+# --------------------------------------------------------------------------- certificate authority
+# POLICY: this lab never creates a self-signed certificate. It creates the subordinate (issuing) CA key and a
+# CSR; an external / enterprise CA signs it, and the signed certificate + chain are imported. The external
+# root certificate is used only as an imported trust anchor.
+CA_DIR = OUT_DIR / "ca"
+CA_FILES = {
+    "key": CA_DIR / "sub-ca.key", "csr": CA_DIR / "sub-ca.csr", "crt": CA_DIR / "sub-ca.crt",
+    "chain": CA_DIR / "ca-chain.pem",          # subordinate CA + any intermediates (NOT the root)
+    "bundle": CA_DIR / "trust-bundle.pem",     # external root certificate(s) - trust anchor
+}
 
+
+def _subject(s: LabSettings) -> x509.Name:
     attrs = [x509.NameAttribute(NameOID.COUNTRY_NAME, s.country)]
     if s.state:
         attrs.append(x509.NameAttribute(NameOID.STATE_OR_PROVINCE_NAME, s.state))
@@ -155,58 +158,116 @@ def _make_root(s: LabSettings):
     if s.org_unit:
         attrs.append(x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, s.org_unit))
     attrs.append(x509.NameAttribute(NameOID.COMMON_NAME, s.common_name))
-    name = x509.Name(attrs)
+    return x509.Name(attrs)
 
-    now = dt.datetime.now(dt.timezone.utc)
-    ski = x509.SubjectKeyIdentifier.from_public_key(key.public_key())
-    cert = (
-        x509.CertificateBuilder()
-        .subject_name(name).issuer_name(name)
-        .public_key(key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - dt.timedelta(minutes=5))
-        .not_valid_after(now + dt.timedelta(days=s.root_validity_days))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+
+def create_ca_csr(s: LabSettings) -> tuple[list[str], list[str], Path | None]:
+    """Step 1a: validate the form, create the subordinate CA private key + CSR (no certificate is created)."""
+    errors, warnings = validate(s)
+    if errors:
+        return errors, warnings, None
+    CA_DIR.mkdir(parents=True, exist_ok=True)
+    fam, size = ROOT_ALGORITHMS[s.root_algorithm]
+    key = rsa.generate_private_key(public_exponent=65537, key_size=size) if fam == "RSA" else \
+        ec.generate_private_key(ec.SECP256R1() if size == "P-256" else ec.SECP384R1())
+    csr = (
+        x509.CertificateSigningRequestBuilder().subject_name(_subject(s))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)   # may sign leaves only
         .add_extension(x509.KeyUsage(digital_signature=True, key_cert_sign=True, crl_sign=True,
                                      content_commitment=False, key_encipherment=False, data_encipherment=False,
                                      key_agreement=False, encipher_only=False, decipher_only=False), critical=True)
-        .add_extension(ski, critical=False)
-        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ski), critical=False)
         # SPIFFE X509-SVID spec: signing certificates MAY carry the trust domain's SPIFFE ID
         .add_extension(x509.SubjectAlternativeName([x509.UniformResourceIdentifier(f"spiffe://{s.trust_domain}")]),
                        critical=False)
         .sign(key, HASHES[s.signature_hash]())
     )
-    return key, cert
+    pem, pkcs8 = serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8
+    # Unencrypted PKCS#8 so SPIRE's "disk" UpstreamAuthority can read it (lab only; git-ignored, ACL-protected).
+    CA_FILES["key"].write_bytes(key.private_bytes(pem, pkcs8, serialization.NoEncryption()))
+    CA_FILES["csr"].write_bytes(csr.public_bytes(pem))
+    if s.backup_passphrase:
+        (CA_DIR / "sub-ca.key.enc.pem").write_bytes(
+            key.private_bytes(pem, pkcs8, serialization.BestAvailableEncryption(s.backup_passphrase.encode())))
+    for stale in ("crt", "chain", "bundle"):  # a new key invalidates any previously imported certificate
+        CA_FILES[stale].unlink(missing_ok=True)
+    public = asdict(s)
+    public.pop("backup_passphrase")
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    (OUT_DIR / "settings.json").write_text(json.dumps(public, indent=2), newline="\n")
+    protect_dir(CA_DIR)
+    return [], warnings, CA_FILES["csr"]
 
 
-def _make_subordinate(s: LabSettings, root_key, root_cert):
-    """Subordinate (issuing) CA signed by the root: issues the leaf certificates so the root can stay offline."""
-    fam, size = ROOT_ALGORITHMS[s.root_algorithm]
-    if fam == "RSA":
-        key = rsa.generate_private_key(public_exponent=65537, key_size=size)
-    else:
-        key = ec.generate_private_key(ec.SECP256R1() if size == "P-256" else ec.SECP384R1())
-    root_cn = root_cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-    cn = f"{root_cn[0].value if root_cn else s.common_name} Issuing CA"[:64]
-    attrs = [a for a in root_cert.subject if a.oid != NameOID.COMMON_NAME] + [x509.NameAttribute(NameOID.COMMON_NAME, cn)]
+def _split_pem(data: bytes) -> list[x509.Certificate]:
+    return x509.load_pem_x509_certificates(data) if b"-----BEGIN" in data else [x509.load_der_x509_certificate(data)]
+
+
+def _is_self_signed(c: x509.Certificate) -> bool:
+    if c.issuer != c.subject:
+        return False
+    try:
+        c.verify_directly_issued_by(c)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def import_signed_ca(cert_file: Path, chain_file: Path | None = None) -> list[tuple[str, bool, str]]:
+    """Step 1b: import the externally signed subordinate CA certificate and its chain up to the root.
+
+    cert_file may contain the subordinate CA alone or the whole chain; chain_file (optional) adds
+    intermediates and the root. Nothing is written unless every check passes."""
+    r: list[tuple[str, bool, str]] = []
+    if not CA_FILES["key"].exists():
+        return [("Subordinate CA key exists (run 1a first)", False, str(CA_FILES["key"]))]
+    certs = _split_pem(Path(cert_file).read_bytes()) + (_split_pem(Path(chain_file).read_bytes()) if chain_file else [])
+    key = serialization.load_pem_private_key(CA_FILES["key"].read_bytes(), password=None)
+    spki = lambda k: k.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)  # noqa: E731
+    sub = next((c for c in certs if spki(c.public_key()) == spki(key.public_key())), None)
+    r.append(("Signed certificate matches the subordinate CA key from 1a", sub is not None, ""))
+    if sub is None:
+        return r
+    r.append(("Subordinate CA is NOT self-signed (policy)", not _is_self_signed(sub), sub.issuer.rfc4514_string()))
+    bc = sub.extensions.get_extension_for_class(x509.BasicConstraints).value if any(
+        isinstance(e.value, x509.BasicConstraints) for e in sub.extensions) else None
+    r.append(("basicConstraints CA=TRUE", bool(bc and bc.ca), f"pathlen={bc.path_length}" if bc else "missing"))
+    ku = next((e.value for e in sub.extensions if isinstance(e.value, x509.KeyUsage)), None)
+    r.append(("keyUsage includes keyCertSign", bool(ku and ku.key_cert_sign), ""))
     now = dt.datetime.now(dt.timezone.utc)
-    days = max(1, min(s.root_validity_days // 2, 1825))  # sub CA lives at most half the root's life (max 5 y)
-    cert = (
-        x509.CertificateBuilder()
-        .subject_name(x509.Name(attrs)).issuer_name(root_cert.subject)
-        .public_key(key.public_key()).serial_number(x509.random_serial_number())
-        .not_valid_before(now - dt.timedelta(minutes=5))
-        .not_valid_after(min(now + dt.timedelta(days=days), root_cert.not_valid_after_utc))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)  # may sign leaves only
-        .add_extension(x509.KeyUsage(digital_signature=True, key_cert_sign=True, crl_sign=True,
-                                     content_commitment=False, key_encipherment=False, data_encipherment=False,
-                                     key_agreement=False, encipher_only=False, decipher_only=False), critical=True)
-        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
-        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(root_cert.public_key()), critical=False)
-        .sign(root_key, HASHES[s.signature_hash]())
-    )
-    return key, cert
+    r.append(("Currently valid", sub.not_valid_before_utc <= now <= sub.not_valid_after_utc,
+              f"expires {sub.not_valid_after_utc:%Y-%m-%d}"))
+    alg = sub.signature_hash_algorithm.name if sub.signature_hash_algorithm else "n/a"
+    r.append(("Signed with SHA-2", alg in ("sha256", "sha384", "sha512"), alg))
+
+    # Build the path sub -> intermediates -> root using the supplied certificates
+    others = [c for c in certs if c is not sub]
+    path, current, ok, why = [sub], sub, True, ""
+    while not _is_self_signed(current):
+        issuer = next((c for c in others if c.subject == current.issuer and c not in path), None)
+        if issuer is None:
+            ok, why = False, f"issuer not supplied: {current.issuer.rfc4514_string()}"
+            break
+        try:
+            current.verify_directly_issued_by(issuer)
+        except Exception as exc:  # noqa: BLE001
+            ok, why = False, f"signature check failed: {exc}"
+            break
+        path.append(issuer)
+        current = issuer
+    r.append(("Chain verifies up to the external root CA", ok, why or " <- ".join(
+        c.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value if c.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        else c.subject.rfc4514_string() for c in path)))
+    if not all(x[1] for x in r):
+        return r
+    pem = serialization.Encoding.PEM
+    root = path[-1]
+    CA_FILES["crt"].write_bytes(sub.public_bytes(pem))
+    CA_FILES["chain"].write_bytes(b"".join(c.public_bytes(pem) for c in path[:-1]))  # sub + intermediates
+    CA_FILES["bundle"].write_bytes(root.public_bytes(pem))                           # external trust anchor
+    protect_dir(CA_DIR)
+    r.append(("Imported into protected generated\\ca (sub-ca.crt, ca-chain.pem, trust-bundle.pem)", True,
+              f"root: {root.subject.rfc4514_string()}"))
+    return r
 
 
 # --------------------------------------------------------------------------- SPIRE config
@@ -252,6 +313,7 @@ plugins {{
     plugin_data {{
       cert_file_path = "/run/spire/upstream/ca.crt"
       key_file_path = "/run/spire/upstream/ca.key"
+      bundle_file_path = "/run/spire/upstream/bundle.crt"
     }}
   }}
   Notifier "k8sbundle" {{
@@ -615,20 +677,22 @@ def _fingerprint(cert) -> str:
     return cert.fingerprint(hashes.SHA256()).hex(":").upper()
 
 
-def _report(s: LabSettings, cert, warnings: list[str]) -> str:
-    fam, size = ROOT_ALGORITHMS[s.root_algorithm]
+def _report(s: LabSettings, sub, root, warnings: list[str]) -> str:
+    cn = lambda c: c.subject.rfc4514_string()  # noqa: E731
     lines = [
         "SPIFFE/SPIRE LAB - STANDARDS COMPLIANCE REPORT",
         f"Generated: {dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')}",
         "",
+        "Certificate policy     : NO self-signed certificates are generated by this lab",
         f"Trust domain           : spiffe://{s.trust_domain}",
-        f"Root CA subject        : {cert.subject.rfc4514_string()}",
-        f"Root key               : {s.root_algorithm}   signature: {s.signature_hash}",
-        f"Root validity          : {s.root_validity_days} days (until {cert.not_valid_after_utc:%Y-%m-%d})",
-        f"Root SHA-256 fingerprint: {_fingerprint(cert)}",
-        "Subordinate CA         : ca/sub-ca.crt (signed by the root, pathlen 0) - issues the leaf certificates",
+        f"External root CA       : {cn(root)}  (imported trust anchor)",
+        f"Root SHA-256 fingerprint: {_fingerprint(root)}",
+        f"Subordinate CA         : {cn(sub)}",
+        f"  issued by            : {sub.issuer.rfc4514_string()}",
+        f"  valid until          : {sub.not_valid_after_utc:%Y-%m-%d}",
+        f"  key / CSR signature  : {s.root_algorithm} / {s.signature_hash}",
         "CA folder              : generated/ca - Windows ACL restricted to your account + SYSTEM",
-        f"SPIRE intermediate CA  : {s.spire_ca_key_type}, TTL {s.spire_ca_ttl_hours} h",
+        f"SPIRE intermediate CA  : {s.spire_ca_key_type}, TTL {s.spire_ca_ttl_hours} h (signed by the subordinate CA)",
         f"Workload SVIDs         : {s.svid_key_type}, TTL {s.svid_ttl_minutes} min",
         f"Server SPIFFE ID       : spiffe://{s.trust_domain}{s.server_id_path}",
         f"Authorized client ID   : spiffe://{s.trust_domain}{s.client_id_path}",
@@ -636,10 +700,11 @@ def _report(s: LabSettings, cert, warnings: list[str]) -> str:
         "Rogue workload         : no registration entry -> no SVID",
         "",
         "Checks passed:",
-        f"  [PASS] Key algorithm/size meets NIST SP 800-131A / SP 800-57 ({fam} {size})",
+        "  [PASS] No self-signed certificate created; subordinate CA signed by an external CA",
+        f"  [PASS] Key algorithm/size meets NIST SP 800-131A / SP 800-57 ({s.root_algorithm})",
         f"  [PASS] SHA-2 signature hash ({s.signature_hash}); SHA-1 not used",
         "  [PASS] RFC 5280 DN lengths; ISO 3166-1 country code",
-        "  [PASS] CA certificate: basicConstraints CA=TRUE (critical), keyUsage keyCertSign+cRLSign (critical), SKI/AKI",
+        "  [PASS] Subordinate CA: CA=TRUE, keyCertSign; chain verified to the external root",
         "  [PASS] SPIFFE trust-domain and SPIFFE ID path syntax",
         "  [PASS] SPIRE-supported CA and SVID key types",
         "  [PASS] Short-lived SVIDs; SVID TTL <= 1/6 of SPIRE CA TTL",
@@ -657,30 +722,17 @@ def _report(s: LabSettings, cert, warnings: list[str]) -> str:
 
 # --------------------------------------------------------------------------- main entry
 def generate(s: LabSettings, out_dir: Path = OUT_DIR) -> tuple[list[str], list[str], Path | None]:
+    """Step 1c: create the SPIRE / Kubernetes configuration from the IMPORTED subordinate CA."""
     errors, warnings = validate(s)
+    if not all(p.exists() for p in (CA_FILES["key"], CA_FILES["crt"], CA_FILES["chain"], CA_FILES["bundle"])):
+        errors.append("No imported subordinate CA yet: run '1a. Create CA Key + CSR', have an external/enterprise CA "
+                      "sign sub-ca.csr, then '1b. Import Signed CA'. (This lab does not create self-signed certificates.)")
     if errors:
         return errors, warnings, None
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "k8s").mkdir(exist_ok=True)
-    ca_dir = out_dir / "ca"  # protected: root CA + subordinate (issuing) CA
-    ca_dir.mkdir(exist_ok=True)
-
-    key, cert = _make_root(s)
-    sub_key, sub_cert = _make_subordinate(s, key, cert)
-    pem, pkcs8, noenc = serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
-    (ca_dir / "upstream-ca.crt").write_bytes(cert.public_bytes(pem))
-    # Unencrypted PKCS#8 for the SPIRE "disk" UpstreamAuthority (lab only; git-ignored, ACL-protected).
-    # In production these keys would stay inside an HSM.
-    (ca_dir / "upstream-ca.key").write_bytes(key.private_bytes(pem, pkcs8, noenc))
-    (ca_dir / "sub-ca.crt").write_bytes(sub_cert.public_bytes(pem))
-    (ca_dir / "sub-ca.key").write_bytes(sub_key.private_bytes(pem, pkcs8, noenc))
-    (ca_dir / "ca-chain.pem").write_bytes(sub_cert.public_bytes(pem) + cert.public_bytes(pem))
-    if s.backup_passphrase:
-        enc = serialization.BestAvailableEncryption(s.backup_passphrase.encode())
-        (ca_dir / "upstream-ca.key.enc.pem").write_bytes(key.private_bytes(pem, pkcs8, enc))
-        (ca_dir / "sub-ca.key.enc.pem").write_bytes(sub_key.private_bytes(pem, pkcs8, enc))
-    for old in ("upstream-ca.crt", "upstream-ca.key", "upstream-ca.key.enc.pem"):  # pre-1.3 location
-        (out_dir / old).unlink(missing_ok=True)
+    sub = x509.load_pem_x509_certificate(CA_FILES["crt"].read_bytes())
+    root = x509.load_pem_x509_certificates(CA_FILES["bundle"].read_bytes())[0]
 
     (out_dir / "k8s" / "spire.yaml").write_text(_spire_manifest(s), newline="\n")
     (out_dir / "k8s" / "demo.yaml").write_text(_demo_manifest(s), newline="\n")
@@ -698,25 +750,21 @@ def generate(s: LabSettings, out_dir: Path = OUT_DIR) -> tuple[list[str], list[s
         "INTRUDER_SA": s.intruder_id_path.rsplit("/", 1)[-1],
         "SVID_TTL_SECONDS": str(s.svid_ttl_minutes * 60),
         "SVID_KEY_TYPE": s.svid_key_type,
-        "ROOT_FINGERPRINT": _fingerprint(cert).replace(":", ""),
+        "ROOT_FINGERPRINT": _fingerprint(root).replace(":", ""),
     }
     (out_dir / "lab.env").write_text("".join(f'{k}="{v}"\n' for k, v in env.items()), newline="\n")
-
     public = asdict(s)
     public.pop("backup_passphrase")
     (out_dir / "settings.json").write_text(json.dumps(public, indent=2), newline="\n")
-    (out_dir / "report.txt").write_text(_report(s, cert, warnings), newline="\n")
+    (out_dir / "report.txt").write_text(_report(s, sub, root, warnings), newline="\n")
 
     manifest = []
-    for p in sorted([*out_dir.glob("*"), *ca_dir.glob("*"), *(out_dir / "k8s").glob("*")]):
+    for p in sorted([*out_dir.glob("*"), *CA_DIR.glob("*"), *(out_dir / "k8s").glob("*")]):
         if p.is_file() and p.name != "manifest.sha256":
             manifest.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(out_dir).as_posix()}")
     (out_dir / "manifest.sha256").write_text("\n".join(manifest) + "\n", newline="\n")
-    protect_dir(ca_dir)
+    protect_dir(CA_DIR)
     return [], warnings, out_dir
-
-
-CA_DIR = OUT_DIR / "ca"
 
 
 def protect_dir(path: Path) -> str:

@@ -109,6 +109,15 @@ def decode(path: Path) -> tuple[str, list[tuple[str, bool, str]]]:
                 f"  SHA-1 fingerprint       : {obj.fingerprint(hashes.SHA1()).hex(':').upper()}  (display only)"]
         checks.append(("Serial number >= 64 bits of entropy (CA/B Forum)", obj.serial_number.bit_length() >= 63,
                        f"{obj.serial_number.bit_length()} bits"))
+        self_signed = obj.issuer == obj.subject
+        out.append(f"  Self-signed             : {'YES' if self_signed else 'no'}")
+        if not self_signed:
+            checks.append(("Not self-signed (policy)", True, "issued by " + obj.issuer.rfc4514_string()))
+        elif "trust-bundle" in Path(path).name:
+            checks.append(("Self-signed root is the IMPORTED external trust anchor (not generated here)", True, ""))
+        else:
+            checks.append(("Not self-signed (policy: self-signed certificates are a violation)", False,
+                           "issuer = subject"))
 
     section("Public key")
     desc, strong, rule = _key_desc(obj.public_key())
