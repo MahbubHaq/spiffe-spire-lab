@@ -17,8 +17,10 @@ import subprocess
 import threading
 import tkinter as tk
 import webbrowser
-from tkinter import messagebox, ttk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
 
+import decoder as dc
 import generator as g
 import webtest as wt
 
@@ -136,6 +138,8 @@ class LabGui(tk.Tk):
                           ("5. Validate Cert Files", self.on_cert_validate),
                           ("6. Start HTTPS Server", self.on_web_toggle),
                           ("7. Test HTTPS + API Token", self.on_web_test),
+                          ("Calltrace", self.on_calltrace),
+                          ("Decode Cert/CSR", self.on_decode),
                           ("Open in Browser", self.on_open_browser),
                           ("Copy API Token", self.on_copy_token)):
             b = ttk.Button(cert_row, text=text, command=cmd)
@@ -278,10 +282,138 @@ class LabGui(tk.Tk):
             return
 
         def worker() -> None:
-            results = wt.run_web_tests()
+            # if a live Calltrace is open, keep logging TLS keys so Wireshark can decrypt this traffic too
+            results = wt.run_web_tests(keylog=getattr(self, "keylog", None))
             self.after(0, lambda: self._results("Test HTTPS + API Token", results))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def on_calltrace(self) -> None:
+        """Capture the HTTPS + API tests with Wireshark (loopback), decrypt with TLS keys, show the trace."""
+        reason = wt.wireshark_available()
+        if reason:
+            messagebox.showerror("Wireshark not available", reason)
+            return
+        if not wt.FILES["chain"].exists():
+            messagebox.showinfo("Generate first", "Click '4. Generate Cert Files' first.")
+            return
+        if not self.web.running:
+            self.write(self.web.start() + "\n", "pass")
+            self.web_btn.config(text="6. Stop HTTPS Server")
+        self.write("=== Calltrace: live Wireshark capture of the HTTPS + API token tests (loopback, tcp port 9443) ===\n", "head")
+        self.write("Approve the Windows UAC prompt so Wireshark can capture (Npcap is restricted to administrators).\n", "warn")
+        try:
+            self.keylog, elevated = wt.start_wireshark_live()
+        except Exception as exc:  # noqa: BLE001 - shown to the user
+            self.write(f"FAIL  Could not start Wireshark: {exc}\n", "fail")
+            return
+        if not elevated:
+            self.write("UAC was declined - Wireshark started without administrator rights and may capture 0 packets.\n", "fail")
+        self.status.config(text="Calltrace: waiting for Wireshark to start capturing ...", foreground="blue")
+        self.write("Wireshark is opening and capturing live. The tests will run in 10 seconds ...\n", None)
+        self.after(10000, self._calltrace_run_tests)
+
+    def _calltrace_run_tests(self) -> None:
+        self.status.config(text="Calltrace: running tests - watch the Wireshark window", foreground="blue")
+
+        def worker() -> None:
+            results = wt.run_web_tests(keylog=self.keylog)
+            self.after(0, lambda: self._calltrace_done(results))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _calltrace_done(self, results) -> None:
+        self._results("Calltrace test results", results)
+        self.write("In Wireshark you should now see, for each test: Client Hello -> Server Hello, Certificate, Finished "
+                   "(TLS 1.3, decrypted with the session keys) -> GET / or GET /api/status -> HTTP 200 OK / 401 Unauthorized, "
+                   "plus a TLS alert for the untrusted client and the refused TLS 1.1 attempt.\n"
+                   "Click '7. Test HTTPS + API Token' again to send more traffic into the same live trace. "
+                   "In Wireshark use File > Save As to keep the capture.\n"
+                   f"TLS session key log (lab only): {self.keylog}\n", None)
+
+    def _show_calltrace(self, data: dict) -> None:
+        s = data["stats"]
+        self.write(f"Captured {s['packets']} packets, {s['tls_sessions']} TLS sessions, "
+                   f"{s['decrypted_http']} decrypted HTTP messages\n", "pass" if s["decrypted_http"] else "warn")
+        self.write("\n--- TLS handshakes, alerts and decrypted HTTP (frame | time s | src port -> dst port | protocol | info) ---\n", "head")
+        for line in data["trace"]:
+            f = (line.split("\t") + [""] * 6)[:6]
+            info = f[5]
+            tag = "fail" if ("Alert" in info or " 401 " in info or "Unauthorized" in info) else \
+                  "pass" if (" 200 " in info or "200 OK" in info) else None
+            self.write(f"{f[0]:>5} | {float(f[1] or 0):7.3f} | {f[2]:>5} -> {f[3]:<5} | {f[4]:<8} | {info}\n", tag)
+        self.write("\n--- Decrypted HTTP exchanges (bearer token is never printed) ---\n", "head")
+        for line in data["http"]:
+            f = (line.split("\t") + [""] * 5)[:5]
+            text = f"{f[1]} {f[2]}" if f[1] else f"HTTP {f[3]} {f[4]}"
+            tag = "pass" if f[3] == "200" else "fail" if f[3] == "401" else None
+            self.write(f"{f[0]:>5} | {text}\n", tag)
+        self._results("Calltrace test results", data["results"])
+        self.write(f"Trace saved: {data['pcap']}\nTLS keys:    {data['keylog']}  (lab only - lets Wireshark decrypt this capture)\n"
+                   "Opening the capture in Wireshark (display filter: TLS handshakes, alerts and HTTP) ...\n", None)
+        wt.open_in_wireshark(data["pcap"], data["keylog"])
+
+    def on_decode(self) -> None:
+        """Viewer window: decode a certificate or CSR and check its parameters."""
+        known = {
+            "Root CA certificate (upstream-ca.crt)": g.OUT_DIR / "upstream-ca.crt",
+            "Server certificate (webtest/server.crt)": wt.FILES["crt"],
+            "Server CSR (webtest/server.csr)": wt.FILES["csr"],
+        }
+        win = tk.Toplevel(self)
+        win.title("Certificate / CSR Decoder")
+        win.geometry("980x720")
+        top = ttk.Frame(win, padding=8)
+        top.pack(fill="x")
+        ttk.Label(top, text="File:").pack(side="left")
+        choice = tk.StringVar()
+        combo = ttk.Combobox(top, textvariable=choice, width=60, state="readonly",
+                             values=[k for k, p in known.items() if p.exists()] or ["(no files yet - generate first)"])
+        combo.pack(side="left", padx=6)
+        nb = ttk.Notebook(win)
+        nb.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        views = {}
+        for name in ("Decoded parameters + checks", "OpenSSL -text"):
+            txt = tk.Text(nb, font=("Consolas", 9), wrap="none", bg="#111", fg="#ddd")
+            for tag, color in (("pass", "#4caf50"), ("fail", "#f44336"), ("head", "#64b5f6")):
+                txt.tag_configure(tag, foreground=color)
+            nb.add(txt, text=name)
+            views[name] = txt
+
+        def show(path) -> None:
+            for t in views.values():
+                t.delete("1.0", "end")
+            try:
+                report, checks = dc.decode(path)
+            except Exception as exc:  # noqa: BLE001 - shown to the user
+                views["Decoded parameters + checks"].insert("end", f"Could not decode {path}: {exc}\n", "fail")
+                return
+            v = views["Decoded parameters + checks"]
+            for line in report.splitlines(keepends=True):
+                v.insert("end", line, "head" if line.startswith("---") else ())
+            v.insert("end", "\n--- Standards checks " + "-" * 40 + "\n", "head")
+            for name, ok, detail in checks:
+                v.insert("end", f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else "") + "\n",
+                         "pass" if ok else "fail")
+            views["OpenSSL -text"].insert("end", dc.openssl_text(path))
+            self.write(f"Decoded {path}: {sum(ok for _, ok, _ in checks)}/{len(checks)} checks passed\n", None)
+
+        def on_pick(_=None) -> None:
+            if choice.get() in known:
+                show(known[choice.get()])
+
+        def browse() -> None:
+            p = filedialog.askopenfilename(parent=win, title="Choose a certificate or CSR",
+                                           filetypes=[("Certificates / CSRs", "*.crt *.cer *.pem *.csr *.der *.req"), ("All files", "*.*")])
+            if p:
+                choice.set(Path(p).name)
+                show(Path(p))
+
+        combo.bind("<<ComboboxSelected>>", on_pick)
+        ttk.Button(top, text="Browse...", command=browse).pack(side="left", padx=4)
+        if combo["values"] and combo["values"][0] in known:
+            combo.current(0)
+            on_pick()
 
     def on_open_browser(self) -> None:
         if not self.web.running:

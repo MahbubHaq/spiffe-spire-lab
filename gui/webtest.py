@@ -25,6 +25,7 @@ import http.client
 import ipaddress
 import json
 import secrets
+import socket
 import ssl
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -258,6 +259,10 @@ class WebServer:
 # --------------------------------------------------------------------------- tests
 def _get(path: str, ctx: ssl.SSLContext, headers: dict | None = None, port: int = PORT):
     conn = http.client.HTTPSConnection(HOST, port, context=ctx, timeout=5)
+    # Connect straight to 127.0.0.1 (the server listens on IPv4 only, and trying ::1 first costs ~2 s
+    # on Windows) while TLS still sends SNI and verifies the certificate for "localhost".
+    conn._create_connection = lambda addr, timeout=None, source_address=None: socket.create_connection(
+        ("127.0.0.1", addr[1]), timeout)
     try:
         conn.request("GET", path, headers=headers or {})
         version = conn.sock.version()  # read before the response closes the socket
@@ -267,10 +272,12 @@ def _get(path: str, ctx: ssl.SSLContext, headers: dict | None = None, port: int 
         conn.close()
 
 
-def run_web_tests(port: int = PORT) -> list[Result]:
+def run_web_tests(port: int = PORT, keylog: Path | None = None) -> list[Result]:
     r: list[Result] = []
     token = read_token()
     trusted = ssl.create_default_context(cafile=str(ROOT_CRT))  # trusts ONLY our root CA, checks hostname
+    if keylog:  # NSS key log so Wireshark can decrypt the captured TLS (lab/troubleshooting only)
+        trusted.keylog_filename = str(keylog)
     try:
         status, body, ver = _get("/", trusted, port=port)
         r.append(("HTTPS handshake verified against root CA (hostname localhost)", True, ver))
@@ -289,8 +296,11 @@ def run_web_tests(port: int = PORT) -> list[Result]:
     status, _, _ = _get("/api/status", trusted, {"Authorization": "Bearer wrong-token-123"}, port)
     r.append(("API call with WRONG token -> 401", status == 401, f"HTTP {status}"))
 
+    untrusted = ssl.create_default_context()
+    if keylog:
+        untrusted.keylog_filename = str(keylog)
     try:  # a client that does NOT trust our private root must refuse the certificate
-        _get("/", ssl.create_default_context(), port=port)
+        _get("/", untrusted, port=port)
         r.append(("Client without the root CA refuses the certificate", False, "connection unexpectedly trusted"))
     except ssl.SSLCertVerificationError:
         r.append(("Client without the root CA refuses the certificate", True, "certificate verify failed (expected)"))
@@ -304,3 +314,107 @@ def run_web_tests(port: int = PORT) -> list[Result]:
     except (ssl.SSLError, OSError):
         r.append(("TLS 1.1 connection refused", True, "handshake rejected (expected)"))
     return r
+
+
+# --------------------------------------------------------------------------- calltrace
+WIRESHARK_DIR = Path(r"C:\Program Files\Wireshark")
+LOOPBACK_IF = r"\Device\NPF_Loopback"
+TRACE_ROOT = GEN / "calltrace"
+
+
+def wireshark_available() -> str:
+    """Return '' if dumpcap/tshark/Wireshark and Npcap loopback are usable, else a reason."""
+    for exe in ("dumpcap.exe", "tshark.exe", "Wireshark.exe"):
+        if not (WIRESHARK_DIR / exe).exists():
+            return f"{exe} not found in {WIRESHARK_DIR} - install Wireshark with Npcap (loopback support)."
+    return ""
+
+
+def _tshark(args: list[str]) -> list[str]:
+    import subprocess
+    p = subprocess.run([str(WIRESHARK_DIR / "tshark.exe"), *args], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return [ln for ln in p.stdout.splitlines() if ln.strip()]
+
+
+def calltrace(port: int = PORT, capture_seconds: int = 7) -> dict:
+    """Capture the HTTPS + API tests on the loopback adapter with TLS keys, then summarise with tshark.
+
+    Returns {'results', 'pcap', 'keylog', 'trace', 'http', 'stats'}.
+    """
+    import subprocess
+    import time
+
+    reason = wireshark_available()
+    if reason:
+        raise FileNotFoundError(reason)
+    out = TRACE_ROOT / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out.mkdir(parents=True, exist_ok=True)
+    pcap, keylog = out / "calltrace.pcapng", out / "tls-keys.log"
+
+    # dumpcap buffers its output until it stops, so give it 3 s to open the adapter, then run the tests
+    cap = subprocess.Popen(
+        [str(WIRESHARK_DIR / "dumpcap.exe"), "-i", LOOPBACK_IF, "-f", f"tcp port {port}",
+         "-a", f"duration:{capture_seconds}", "-q", "-w", str(pcap)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    time.sleep(3)
+    if cap.poll() is not None:
+        raise RuntimeError("Packet capture failed to start: " + (cap.stdout.read().strip() if cap.stdout else ""))
+    results = run_web_tests(port, keylog=keylog)
+    summary = cap.communicate(timeout=capture_seconds + 15)[0] or ""
+    if "Packets captured: 0" in summary or not pcap.exists():
+        raise RuntimeError(
+            "Wireshark captured 0 packets on the loopback adapter, although the tests ran "
+            f"({sum(ok for _, ok, _ in results)}/{len(results)} passed). Security software that filters local "
+            "traffic (for example Norton web protection / HTTPS scanning) can hide loopback traffic from Npcap. "
+            "Turn it off briefly, click Calltrace again, then turn it back on.")
+
+    tls_opt = ["-o", f"tls.keylog_file:{keylog}"]
+    trace = _tshark(["-r", str(pcap), *tls_opt, "-Y", "tls.handshake.type or tls.alert_message or http",
+                     "-T", "fields", "-E", "separator=\t",
+                     "-e", "frame.number", "-e", "frame.time_relative", "-e", "tcp.srcport", "-e", "tcp.dstport",
+                     "-e", "_ws.col.Protocol", "-e", "_ws.col.Info"])
+    # Decrypted HTTP exchanges (method/URI/status only - the bearer token is never printed)
+    http = _tshark(["-r", str(pcap), *tls_opt, "-Y", "http", "-T", "fields", "-E", "separator=\t",
+                    "-e", "frame.number", "-e", "http.request.method", "-e", "http.request.uri",
+                    "-e", "http.response.code", "-e", "http.response.phrase"])
+    stats = {
+        "packets": len(_tshark(["-r", str(pcap), "-T", "fields", "-e", "frame.number"])),
+        "tls_sessions": len(_tshark(["-r", str(pcap), "-Y", "tls.handshake.type == 1", "-T", "fields", "-e", "frame.number"])),
+        "decrypted_http": len(http),
+    }
+    return {"results": results, "pcap": pcap, "keylog": keylog, "trace": trace, "http": http, "stats": stats}
+
+
+TRACE_FILTER = "tls.handshake.type or tls.alert_message or http"
+
+
+def start_wireshark_live(port: int = PORT) -> tuple[Path, bool]:
+    """Open Wireshark capturing live on the loopback adapter (tcp port <port>) with TLS decryption.
+
+    Npcap on this laptop is restricted to administrators, so Wireshark is started elevated
+    (Windows shows a UAC prompt). Returns (keylog path, elevated?).
+    """
+    import ctypes
+    import subprocess
+
+    out = TRACE_ROOT / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out.mkdir(parents=True, exist_ok=True)
+    keylog = out / "tls-keys.log"
+    keylog.touch()  # Wireshark re-reads this file as new TLS session keys are appended
+    args = ["-i", LOOPBACK_IF, "-k", "-f", f"tcp port {port}",
+            "-o", f"tls.keylog_file:{keylog}", "-Y", TRACE_FILTER]
+    exe = str(WIRESHARK_DIR / "Wireshark.exe")
+    params = subprocess.list2cmdline(args)
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, str(out), 1)
+    if rc > 32:
+        return keylog, True
+    subprocess.Popen([exe, *args], cwd=str(out))  # UAC declined: try without elevation
+    return keylog, False
+
+
+def open_in_wireshark(pcap: Path, keylog: Path) -> None:
+    import subprocess
+    subprocess.Popen([str(WIRESHARK_DIR / "Wireshark.exe"), "-o", f"tls.keylog_file:{keylog}",
+                      "-Y", "tls.handshake.type or tls.alert_message or http", "-r", str(pcap)])

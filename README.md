@@ -59,6 +59,14 @@ against standards before anything is generated.
 10. **Copy API Token** / **Open in Browser** – try it yourself:
     `curl.exe --ssl-no-revoke --cacert C:\Spiffe_Spire\generated\upstream-ca.crt -H "Authorization: Bearer <token>" https://localhost:9443/api/status`
     (the browser warns about the certificate because the lab root CA is private and not in the Windows trust store).
+11. **Calltrace** – opens **Wireshark** (as administrator – approve the UAC prompt, because Npcap is restricted
+    to administrators) capturing live on the Npcap loopback adapter (`tcp port 9443`) with a TLS key log, then runs
+    the HTTPS + API tests. Wireshark shows the decrypted TLS 1.3 handshakes, `GET /` and `GET /api/status`
+    → 200 / 401 / 401, the untrusted-client alert and the refused TLS 1.1 attempt. Requires Wireshark + Npcap
+    with loopback support. The key log is lab-only (it can decrypt the captured traffic).
+12. **Decode Cert/CSR** – viewer for the root CA, server certificate, CSR or any PEM/DER file: every parameter
+    (subject, issuer, validity, serial, key, signature, extensions with critical flags, fingerprints), a
+    PASS/FAIL standards check, and the `openssl x509|req -text` view (OpenSSL from Git for Windows).
 
 Command-line equivalent (Ubuntu): `bash scripts/deploy.sh`, `bash scripts/test.sh`, `bash scripts/destroy.sh`.
 

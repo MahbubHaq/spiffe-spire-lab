@@ -17,3 +17,7 @@ __pycache__/
 # Personal notes (never publish)
 README_1st.txt
 *.txt
+
+# Local-only documents (never publish)
+MOP-*.docx
+~$*.docx
