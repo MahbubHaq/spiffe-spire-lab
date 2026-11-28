@@ -180,6 +180,35 @@ def _make_root(s: LabSettings):
     return key, cert
 
 
+def _make_subordinate(s: LabSettings, root_key, root_cert):
+    """Subordinate (issuing) CA signed by the root: issues the leaf certificates so the root can stay offline."""
+    fam, size = ROOT_ALGORITHMS[s.root_algorithm]
+    if fam == "RSA":
+        key = rsa.generate_private_key(public_exponent=65537, key_size=size)
+    else:
+        key = ec.generate_private_key(ec.SECP256R1() if size == "P-256" else ec.SECP384R1())
+    root_cn = root_cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    cn = f"{root_cn[0].value if root_cn else s.common_name} Issuing CA"[:64]
+    attrs = [a for a in root_cert.subject if a.oid != NameOID.COMMON_NAME] + [x509.NameAttribute(NameOID.COMMON_NAME, cn)]
+    now = dt.datetime.now(dt.timezone.utc)
+    days = max(1, min(s.root_validity_days // 2, 1825))  # sub CA lives at most half the root's life (max 5 y)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name(attrs)).issuer_name(root_cert.subject)
+        .public_key(key.public_key()).serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(minutes=5))
+        .not_valid_after(min(now + dt.timedelta(days=days), root_cert.not_valid_after_utc))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)  # may sign leaves only
+        .add_extension(x509.KeyUsage(digital_signature=True, key_cert_sign=True, crl_sign=True,
+                                     content_commitment=False, key_encipherment=False, data_encipherment=False,
+                                     key_agreement=False, encipher_only=False, decipher_only=False), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(root_cert.public_key()), critical=False)
+        .sign(root_key, HASHES[s.signature_hash]())
+    )
+    return key, cert
+
+
 # --------------------------------------------------------------------------- SPIRE config
 def _server_conf(s: LabSettings) -> str:
     return f'''server {{
@@ -597,6 +626,8 @@ def _report(s: LabSettings, cert, warnings: list[str]) -> str:
         f"Root key               : {s.root_algorithm}   signature: {s.signature_hash}",
         f"Root validity          : {s.root_validity_days} days (until {cert.not_valid_after_utc:%Y-%m-%d})",
         f"Root SHA-256 fingerprint: {_fingerprint(cert)}",
+        "Subordinate CA         : ca/sub-ca.crt (signed by the root, pathlen 0) - issues the leaf certificates",
+        "CA folder              : generated/ca - Windows ACL restricted to your account + SYSTEM",
         f"SPIRE intermediate CA  : {s.spire_ca_key_type}, TTL {s.spire_ca_ttl_hours} h",
         f"Workload SVIDs         : {s.svid_key_type}, TTL {s.svid_ttl_minutes} min",
         f"Server SPIFFE ID       : spiffe://{s.trust_domain}{s.server_id_path}",
@@ -631,17 +662,25 @@ def generate(s: LabSettings, out_dir: Path = OUT_DIR) -> tuple[list[str], list[s
         return errors, warnings, None
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "k8s").mkdir(exist_ok=True)
+    ca_dir = out_dir / "ca"  # protected: root CA + subordinate (issuing) CA
+    ca_dir.mkdir(exist_ok=True)
 
     key, cert = _make_root(s)
-    (out_dir / "upstream-ca.crt").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-    # Unencrypted PKCS#8 for the SPIRE "disk" UpstreamAuthority (lab only; git-ignored).
-    # In production this key would stay inside an HSM.
-    (out_dir / "upstream-ca.key").write_bytes(key.private_bytes(
-        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    sub_key, sub_cert = _make_subordinate(s, key, cert)
+    pem, pkcs8, noenc = serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    (ca_dir / "upstream-ca.crt").write_bytes(cert.public_bytes(pem))
+    # Unencrypted PKCS#8 for the SPIRE "disk" UpstreamAuthority (lab only; git-ignored, ACL-protected).
+    # In production these keys would stay inside an HSM.
+    (ca_dir / "upstream-ca.key").write_bytes(key.private_bytes(pem, pkcs8, noenc))
+    (ca_dir / "sub-ca.crt").write_bytes(sub_cert.public_bytes(pem))
+    (ca_dir / "sub-ca.key").write_bytes(sub_key.private_bytes(pem, pkcs8, noenc))
+    (ca_dir / "ca-chain.pem").write_bytes(sub_cert.public_bytes(pem) + cert.public_bytes(pem))
     if s.backup_passphrase:
-        (out_dir / "upstream-ca.key.enc.pem").write_bytes(key.private_bytes(
-            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-            serialization.BestAvailableEncryption(s.backup_passphrase.encode())))
+        enc = serialization.BestAvailableEncryption(s.backup_passphrase.encode())
+        (ca_dir / "upstream-ca.key.enc.pem").write_bytes(key.private_bytes(pem, pkcs8, enc))
+        (ca_dir / "sub-ca.key.enc.pem").write_bytes(sub_key.private_bytes(pem, pkcs8, enc))
+    for old in ("upstream-ca.crt", "upstream-ca.key", "upstream-ca.key.enc.pem"):  # pre-1.3 location
+        (out_dir / old).unlink(missing_ok=True)
 
     (out_dir / "k8s" / "spire.yaml").write_text(_spire_manifest(s), newline="\n")
     (out_dir / "k8s" / "demo.yaml").write_text(_demo_manifest(s), newline="\n")
@@ -669,15 +708,43 @@ def generate(s: LabSettings, out_dir: Path = OUT_DIR) -> tuple[list[str], list[s
     (out_dir / "report.txt").write_text(_report(s, cert, warnings), newline="\n")
 
     manifest = []
-    for p in sorted(out_dir.rglob("*")):
+    for p in sorted([*out_dir.glob("*"), *ca_dir.glob("*"), *(out_dir / "k8s").glob("*")]):
         if p.is_file() and p.name != "manifest.sha256":
             manifest.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(out_dir).as_posix()}")
     (out_dir / "manifest.sha256").write_text("\n".join(manifest) + "\n", newline="\n")
-    try:
-        os.chmod(out_dir / "upstream-ca.key", 0o600)
-    except OSError:
-        pass
+    protect_dir(ca_dir)
     return [], warnings, out_dir
+
+
+CA_DIR = OUT_DIR / "ca"
+
+
+def protect_dir(path: Path) -> str:
+    """Restrict a folder to the current user + SYSTEM only (Windows ACL, inheritance removed).
+
+    Administrators-group members and other users lose access. Returns a short status line."""
+    if os.name != "nt":
+        os.chmod(path, 0o700)
+        return "chmod 700"
+    import subprocess
+    user = f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')}".lstrip("\\")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    # 1) lock the FOLDER: remove inherited entries, grant only you + SYSTEM, inheritable to files (OI)(CI)
+    p = subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "/Q"],
+                       capture_output=True, text=True, creationflags=flags)
+    if p.returncode != 0:
+        return f"icacls failed: {p.stderr.strip() or p.stdout.strip()}"
+    # 2) make every file inside inherit exactly those folder permissions
+    subprocess.run(["icacls", str(path / "*"), "/reset", "/Q"], capture_output=True, text=True, creationflags=flags)
+    return "protected (owner + SYSTEM only)"
+
+
+def ca_acl_report(path: Path = CA_DIR) -> list[str]:
+    """Current ACL entries on the protected CA folder (for display/tests)."""
+    import subprocess
+    p = subprocess.run(["icacls", str(path)], capture_output=True, text=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return [ln.strip() for ln in p.stdout.splitlines() if ":" in ln and "Successfully" not in ln]
 
 
 if __name__ == "__main__":

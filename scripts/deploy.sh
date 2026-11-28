@@ -37,7 +37,7 @@ kind load docker-image spire-lab-tools:local --name spire
 echo "== 3. SPIRE server + agent (upstream CA from generated/) =="
 kubectl apply -f generated/k8s/spire.yaml
 kubectl -n spire create secret generic spire-upstream-ca \
-  --from-file=ca.crt=generated/upstream-ca.crt --from-file=ca.key=generated/upstream-ca.key \
+  --from-file=ca.crt=generated/ca/upstream-ca.crt --from-file=ca.key=generated/ca/upstream-ca.key \
   --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n spire rollout restart statefulset/spire-server >/dev/null 2>&1 || true
 kubectl -n spire rollout status statefulset/spire-server --timeout=240s

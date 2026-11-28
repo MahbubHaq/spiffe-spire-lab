@@ -174,22 +174,41 @@ class LabGui(tk.Tk):
                ("Delete Kubernetes Cluster", lambda: self.run_wsl("scripts/destroy.sh"),
                 "Deletes the Kubernetes cluster and all SPIRE identities. Your root CA files are kept.")))
 
-        panel("B.  Web-server certificate on Windows  (steps 4-7)",
-              "Uses the ROOT CA from step 1 to issue ONE server certificate, the way you request a TLS certificate at work: "
-              "private key + CSR  ->  certificate signed by the root CA (397 days)  ->  installed on an HTTPS web server  ->  tested.",
+        b_row = panel("B.  Web-server certificate on Windows  (steps 4-7)",
+              "Uses the SUBORDINATE (issuing) CA created in step 1 - itself signed by the root CA - to issue a server "
+              "certificate, the way you request a TLS certificate at work: private key + CSR  ->  certificate (<= 397 days)  "
+              "->  installed on an HTTPS web server  ->  tested. Every certificate gets its own new folder named after its "
+              "common name; the root and subordinate CA stay in the protected generated\\ca folder.",
               "#1b7f3b",
               (("4. Issue Server Certificate", self.on_cert_generate,
-                "Creates the server private key and CSR, has your root CA sign a server certificate for localhost, "
-                "builds the chain and creates an API token. Files go to generated\\webtest."),
+                "Creates a NEW folder generated\\certificates\\<common name>_<date-time> with the server private key, CSR, "
+                "certificate signed by the subordinate CA, chain and API token. Existing certificates are never overwritten."),
                ("5. Check Server Certificate", self.on_cert_validate,
-                "13 checks on the files from step 4: key/CSR/certificate match, signed by your root, SAN, EKU, "
-                "key strength, lifetime and file integrity."),
+                "14 checks on the ACTIVE certificate: key/CSR/certificate match, chain leaf <- subordinate CA <- root, "
+                "SAN, EKU, key strength, lifetime, file integrity, no CA keys in the leaf folder."),
                ("6. Start HTTPS Web Server", self.on_web_toggle,
                 "Installs the step-4 certificate in a web server at https://localhost:9443 that shows "
                 "'TLS encryption successful' and protects /api/status with the API token."),
                ("7. Test HTTPS + API Token (Wireshark)", self.on_web_test,
                 "8 checks (TLS handshake, page, API with valid / missing / wrong token, untrusted client, TLS 1.1) "
                 "and shows the decrypted traffic live in Wireshark (approve the UAC prompt).")))
+
+        # Leaf certificate settings + which issued certificate is active (shown above the step 4-7 buttons)
+        leaf = ttk.Frame(b_row.master)
+        leaf.pack(fill="x", pady=(4, 0), before=b_row)
+        ttk.Label(leaf, text="New certificate common name*").pack(side="left")
+        self.vars["leaf_cn"] = tk.StringVar(value="web01.lab.example.org")
+        ttk.Entry(leaf, textvariable=self.vars["leaf_cn"], width=28).pack(side="left", padx=(6, 14))
+        ttk.Label(leaf, text="Validity (days, max 397)*").pack(side="left")
+        self.vars["leaf_days"] = tk.StringVar(value="397")
+        ttk.Entry(leaf, textvariable=self.vars["leaf_days"], width=6).pack(side="left", padx=(6, 14))
+        ttk.Label(leaf, text="Active certificate (used by 5-7):").pack(side="left")
+        self.active_var = tk.StringVar()
+        self.active_combo = ttk.Combobox(leaf, textvariable=self.active_var, state="readonly", width=44)
+        self.active_combo.pack(side="left", padx=6)
+        self.active_combo.bind("<<ComboboxSelected>>", self.on_select_active)
+        Tooltip(self.active_combo, "Pick any previously issued certificate folder to check, serve and test it.")
+        self.refresh_active()
 
         tools = panel("Tools", "Inspect and troubleshoot - work with the files and server from the steps above.", "#555",
                       (("Calltrace (Wireshark)", self.on_calltrace,
@@ -297,13 +316,33 @@ class LabGui(tk.Tk):
         self.write(("ALL CHECKS PASSED\n" if not failed else f"{failed} CHECK(S) FAILED\n"), "pass" if not failed else "fail")
         self.status.config(text=f"{title}: {'PASS' if not failed else 'FAIL'}", foreground="green" if not failed else "red")
 
+    def refresh_active(self) -> None:
+        names = [p.name for p in wt.leaf_folders()]
+        self.active_combo["values"] = names or ["(none yet - click 4)"]
+        current = wt.active_folder()
+        self.active_var.set(current.name if current else (names[0] if names else "(none yet - click 4)"))
+
+    def on_select_active(self, _=None) -> None:
+        folder = wt.CERTS_ROOT / self.active_var.get()
+        if not folder.exists():
+            return
+        wt.set_active(folder)
+        if self.web.running:  # serve the newly selected certificate
+            self.web.stop()
+            self.web_btn.config(text="6. Start HTTPS Web Server")
+            self.write("HTTPS server stopped - start it again to serve the selected certificate.\n", "warn")
+        self.write(f"Active certificate: {folder.name} (CN={wt.HOST})\n", "pass")
+
     def on_cert_generate(self) -> None:
         try:
             key_type = self.vars["svid_key_type"].get()
-            lines = wt.generate_cert_files(key_type=key_type)
-        except (FileNotFoundError, ValueError) as exc:
-            messagebox.showerror("Cannot generate", str(exc))
+            days = int(self.vars["leaf_days"].get().strip())
+            lines = wt.generate_cert_files(common_name=self.vars["leaf_cn"].get(), key_type=key_type, validity_days=days)
+        except (FileNotFoundError, ValueError, FileExistsError) as exc:
+            messagebox.showerror("Cannot issue certificate", str(exc) if not isinstance(exc, ValueError) or str(exc)
+                                 else "Validity must be a whole number of days.")
             return
+        self.refresh_active()
         if self.web.running:  # restart so the server uses the new certificate
             self.web.stop()
             self.web_btn.config(text="6. Start HTTPS Web Server")
@@ -422,10 +461,12 @@ class LabGui(tk.Tk):
     def on_decode(self) -> None:
         """Viewer window: decode a certificate or CSR and check its parameters."""
         known = {
-            "Root CA certificate (upstream-ca.crt)": g.OUT_DIR / "upstream-ca.crt",
-            "Server certificate (webtest/server.crt)": wt.FILES["crt"],
-            "Server CSR (webtest/server.csr)": wt.FILES["csr"],
+            "Root CA certificate (ca/upstream-ca.crt)": wt.ROOT_CRT,
+            "Subordinate CA certificate (ca/sub-ca.crt)": wt.SUB_CRT,
         }
+        for folder in wt.leaf_folders():  # every issued leaf certificate, newest first
+            known[f"{folder.name} : server.crt"] = folder / "server.crt"
+            known[f"{folder.name} : server.csr"] = folder / "server.csr"
         win = tk.Toplevel(self)
         win.title("Certificate / CSR Decoder")
         win.geometry("980x720")
@@ -488,7 +529,7 @@ class LabGui(tk.Tk):
         self.write("Opening https://localhost:9443/ - your browser will warn that the certificate is not trusted, because "
                    "the lab root CA is private (not in Windows' trust store). The test in step 7 trusts the lab root CA and "
                    "verifies the connection fully.\n", "warn")
-        webbrowser.open(f"https://{wt.HOST}:{wt.PORT}/")
+        webbrowser.open(f"https://localhost:{wt.PORT}/")
 
     def on_copy_token(self) -> None:
         token = wt.read_token()
@@ -498,8 +539,8 @@ class LabGui(tk.Tk):
         self.clipboard_clear()
         self.clipboard_append(token)
         self.write("API token copied to clipboard. Test from PowerShell:\n"
-                   "  curl.exe --ssl-no-revoke --cacert C:\\Spiffe_Spire\\generated\\upstream-ca.crt "
-                   "-H \"Authorization: Bearer <paste token>\" https://localhost:9443/api/status\n", None)
+                   f"  curl.exe --ssl-no-revoke --cacert C:\\Spiffe_Spire\\generated\\ca\\upstream-ca.crt --resolve {wt.HOST}:{wt.PORT}:127.0.0.1 "
+                   f"-H \"Authorization: Bearer <paste token>\" https://{wt.HOST}:{wt.PORT}/api/status\n", None)
 
     def write(self, text: str, tag: str | None) -> None:
         self.log.insert("end", text, tag or ())

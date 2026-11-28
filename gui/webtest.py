@@ -23,6 +23,7 @@ import hmac
 import html
 import http.client
 import ipaddress
+import re
 import json
 import secrets
 import socket
@@ -37,40 +38,89 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 GEN = Path(__file__).resolve().parent.parent / "generated"
-WT = GEN / "webtest"
-ROOT_CRT, ROOT_KEY = GEN / "upstream-ca.crt", GEN / "upstream-ca.key"
-FILES = {
-    "key": WT / "server.key", "csr": WT / "server.csr", "crt": WT / "server.crt",
-    "chain": WT / "server-chain.pem", "token": WT / "api-token.txt", "token_hash": WT / "api-token.sha256",
-    "manifest": WT / "manifest.sha256",
-}
-HOST, PORT = "localhost", 9443
+CA_DIR = GEN / "ca"  # protected folder (owner + SYSTEM ACL): root CA + subordinate CA
+ROOT_CRT, ROOT_KEY = CA_DIR / "upstream-ca.crt", CA_DIR / "upstream-ca.key"
+SUB_CRT, SUB_KEY = CA_DIR / "sub-ca.crt", CA_DIR / "sub-ca.key"
+CERTS_ROOT = GEN / "certificates"  # one new sub-folder per issued leaf certificate: <CN>_<YYYYmmdd-HHMMSS>
+CURRENT_PTR = CERTS_ROOT / "CURRENT"  # name of the active leaf folder (used by steps 5-7)
+FILE_NAMES = {"key": "server.key", "csr": "server.csr", "crt": "server.crt", "chain": "server-chain.pem",
+              "token": "api-token.txt", "token_hash": "api-token.sha256", "manifest": "manifest.sha256"}
+FILES: dict[str, Path] = {}  # paths inside the ACTIVE leaf folder (kept as the same dict object)
+HOST, PORT = "localhost", 9443  # HOST = common name of the active certificate
 SUCCESS_TEXT = "TLS encryption successful"
+DNS_RE = re.compile(r"^(?=.{1,64}$)(\*\.)?([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 Result = tuple[str, bool, str]  # (check name, passed, detail)
 
 
-def _load_root():
-    if not (ROOT_CRT.exists() and ROOT_KEY.exists()):
-        raise FileNotFoundError("Root CA not found - click '1. Create Root CA + SPIRE Config' first.")
+def set_active(folder: Path | None) -> None:
+    """Make a leaf-certificate folder the active one for validate / HTTPS server / tests."""
+    global HOST
+    folder = folder or (CERTS_ROOT / "_none_")
+    FILES.clear()
+    FILES.update({k: folder / v for k, v in FILE_NAMES.items()})
+    if FILES["crt"].exists():
+        cn = x509.load_pem_x509_certificate(FILES["crt"].read_bytes()).subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        HOST = cn[0].value if cn else "localhost"
+    else:
+        HOST = "localhost"
+    if folder.exists():
+        CERTS_ROOT.mkdir(parents=True, exist_ok=True)
+        CURRENT_PTR.write_text(folder.name + "\n", newline="\n")
+
+
+def leaf_folders() -> list[Path]:
+    """All issued leaf-certificate folders, newest first."""
+    if not CERTS_ROOT.exists():
+        return []
+    return sorted((p for p in CERTS_ROOT.iterdir() if p.is_dir() and (p / "server.crt").exists()),
+                  key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def active_folder() -> Path | None:
+    return FILES["crt"].parent if FILES and FILES["crt"].parent.exists() else None
+
+
+def _load_initial() -> None:
+    name = CURRENT_PTR.read_text().strip() if CURRENT_PTR.exists() else ""
+    folder = CERTS_ROOT / name if name and (CERTS_ROOT / name).exists() else (leaf_folders() or [None])[0]
+    set_active(folder)
+
+
+def _load_issuer():
+    """Subordinate (issuing) CA cert + key, and the root CA cert."""
+    if not (ROOT_CRT.exists() and SUB_CRT.exists() and SUB_KEY.exists()):
+        raise FileNotFoundError("Root / subordinate CA not found - click '1. Create Root CA + SPIRE Config' first.")
     root_cert = x509.load_pem_x509_certificate(ROOT_CRT.read_bytes())
-    root_key = serialization.load_pem_private_key(ROOT_KEY.read_bytes(), password=None)
-    return root_cert, root_key
+    sub_cert = x509.load_pem_x509_certificate(SUB_CRT.read_bytes())
+    sub_key = serialization.load_pem_private_key(SUB_KEY.read_bytes(), password=None)
+    return root_cert, sub_cert, sub_key
 
 
 # --------------------------------------------------------------------------- generate
-def generate_cert_files(common_name: str = HOST, key_type: str = "ec-p256", validity_days: int = 397) -> list[str]:
-    """Create server key, CSR, certificate, chain and API token. Returns log lines."""
+def generate_cert_files(common_name: str = "localhost", key_type: str = "ec-p256", validity_days: int = 397) -> list[str]:
+    """Issue a NEW leaf certificate in its own folder generated/certificates/<CN>_<timestamp>/.
+
+    Server key + CSR -> certificate signed by the subordinate CA -> chain (leaf + sub CA) + API token.
+    SAN always includes the CN plus localhost / 127.0.0.1 so the local HTTPS server can use it.
+    """
+    common_name = common_name.strip().lower()
+    if not DNS_RE.match(common_name):
+        raise ValueError("Common name must be a DNS host name, e.g. web01.lab.example.org (letters, digits, '-', '.'; max 64).")
     if not 1 <= validity_days <= 397:
         raise ValueError("Server certificate validity must be 1-397 days (CA/Browser Forum limit).")
-    root_cert, root_key = _load_root()
-    WT.mkdir(parents=True, exist_ok=True)
+    root_cert, sub_cert, sub_key = _load_issuer()
+
+    folder = CERTS_ROOT / f"{common_name.replace('*', 'wildcard')}_{dt.datetime.now():%Y%m%d-%H%M%S}"
+    folder.mkdir(parents=True, exist_ok=False)  # never overwrite an existing certificate
+    paths = {k: folder / v for k, v in FILE_NAMES.items()}
 
     key = rsa.generate_private_key(65537, 2048) if key_type == "rsa-2048" else ec.generate_private_key(ec.SECP256R1())
-    sig_hash = root_cert.signature_hash_algorithm or hashes.SHA256()
+    sig_hash = sub_cert.signature_hash_algorithm or hashes.SHA256()
     org = root_cert.subject.get_attributes_for_oid(NameOID.ORGANIZATION_NAME)
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)] +
                         ([x509.NameAttribute(NameOID.ORGANIZATION_NAME, org[0].value)] if org else []))
-    san = x509.SubjectAlternativeName([x509.DNSName(common_name), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))])
+    dns = list(dict.fromkeys([common_name, "localhost"]))
+    san = x509.SubjectAlternativeName([x509.DNSName(n) for n in dns] + [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))])
 
     csr = (x509.CertificateSigningRequestBuilder().subject_name(subject)
            .add_extension(san, critical=False).sign(key, type(sig_hash)()))
@@ -78,9 +128,10 @@ def generate_cert_files(common_name: str = HOST, key_type: str = "ec-p256", vali
     now = dt.datetime.now(dt.timezone.utc)
     cert = (
         x509.CertificateBuilder()
-        .subject_name(csr.subject).issuer_name(root_cert.subject)
+        .subject_name(csr.subject).issuer_name(sub_cert.subject)
         .public_key(csr.public_key()).serial_number(x509.random_serial_number())
-        .not_valid_before(now - dt.timedelta(minutes=5)).not_valid_after(now + dt.timedelta(days=validity_days))
+        .not_valid_before(now - dt.timedelta(minutes=5))
+        .not_valid_after(min(now + dt.timedelta(days=validity_days), sub_cert.not_valid_after_utc))
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(x509.KeyUsage(digital_signature=True, key_encipherment=key_type == "rsa-2048",
                                      content_commitment=False, data_encipherment=False, key_agreement=False,
@@ -89,41 +140,44 @@ def generate_cert_files(common_name: str = HOST, key_type: str = "ec-p256", vali
         .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
         .add_extension(san, critical=False)
         .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
-        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(root_cert.public_key()), critical=False)
-        .sign(root_key, type(sig_hash)())
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(sub_cert.public_key()), critical=False)
+        .sign(sub_key, type(sig_hash)())
     )
 
     pem = serialization.Encoding.PEM
-    FILES["key"].write_bytes(key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-    FILES["csr"].write_bytes(csr.public_bytes(pem))
-    FILES["crt"].write_bytes(cert.public_bytes(pem))
-    FILES["chain"].write_bytes(cert.public_bytes(pem) + root_cert.public_bytes(pem))
+    paths["key"].write_bytes(key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    paths["csr"].write_bytes(csr.public_bytes(pem))
+    paths["crt"].write_bytes(cert.public_bytes(pem))
+    paths["chain"].write_bytes(cert.public_bytes(pem) + sub_cert.public_bytes(pem))  # server sends leaf + issuing CA
 
     token = secrets.token_urlsafe(32)  # 256 bits of randomness
-    FILES["token"].write_text(token + "\n", newline="\n")
-    FILES["token_hash"].write_text(hashlib.sha256(token.encode()).hexdigest() + "\n", newline="\n")
-
-    lines = [f"{hashlib.sha256(FILES[k].read_bytes()).hexdigest()}  {FILES[k].name}"
+    paths["token"].write_text(token + "\n", newline="\n")
+    paths["token_hash"].write_text(hashlib.sha256(token.encode()).hexdigest() + "\n", newline="\n")
+    lines = [f"{hashlib.sha256(paths[k].read_bytes()).hexdigest()}  {paths[k].name}"
              for k in ("key", "csr", "crt", "chain", "token_hash")]
-    FILES["manifest"].write_text("\n".join(lines) + "\n", newline="\n")
+    paths["manifest"].write_text("\n".join(lines) + "\n", newline="\n")
+    set_active(folder)
 
-    return [f"Created {p.name}" for p in (FILES[k] for k in ("key", "csr", "crt", "chain", "token", "token_hash", "manifest"))] + [
-        f"Server certificate: CN={common_name}, {key_type}, {validity_days} days, signed by {root_cert.subject.rfc4514_string()}",
-        f"Files are in {WT}"]
+    return [f"Created {paths[k].name}" for k in ("key", "csr", "crt", "chain", "token", "token_hash", "manifest")] + [
+        f"Leaf certificate: CN={common_name}, SAN={', '.join(dns)}, 127.0.0.1, {key_type}, {validity_days} days",
+        f"Chain: {common_name}  <-  {sub_cert.subject.rfc4514_string()}  <-  {root_cert.subject.rfc4514_string()}",
+        f"New folder (now active): {folder}"]
 
 
 def read_token() -> str:
-    return FILES["token"].read_text().strip() if FILES["token"].exists() else ""
+    return FILES["token"].read_text().strip() if FILES and FILES["token"].exists() else ""
 
 
 # --------------------------------------------------------------------------- validate
 def validate_cert_files() -> list[Result]:
     r: list[Result] = []
     missing = [p.name for p in FILES.values() if not p.exists()]
-    r.append(("All certificate files exist", not missing, f"missing: {', '.join(missing)}" if missing else f"{len(FILES)} files"))
+    r.append(("All certificate files exist", not missing,
+              f"missing: {', '.join(missing)}" if missing else f"{len(FILES)} files in {FILES['crt'].parent.name}"))
     if missing:
         return r
-    root_cert, _ = _load_root()
+    root_cert = x509.load_pem_x509_certificate(ROOT_CRT.read_bytes())
+    sub_cert = x509.load_pem_x509_certificate(SUB_CRT.read_bytes())
     key = serialization.load_pem_private_key(FILES["key"].read_bytes(), password=None)
     csr = x509.load_pem_x509_csr(FILES["csr"].read_bytes())
     cert = x509.load_pem_x509_certificate(FILES["crt"].read_bytes())
@@ -132,15 +186,17 @@ def validate_cert_files() -> list[Result]:
     r.append(("CSR self-signature is valid", csr.is_signature_valid, "proof of private-key possession"))
     r.append(("CSR public key matches private key", pub(csr.public_key()) == pub(key.public_key()), ""))
     r.append(("Certificate public key matches private key", pub(cert.public_key()) == pub(key.public_key()), ""))
-    r.append(("Certificate issuer = root CA subject", cert.issuer == root_cert.subject, cert.issuer.rfc4514_string()))
+    r.append(("Certificate issuer = subordinate CA subject", cert.issuer == sub_cert.subject, cert.issuer.rfc4514_string()))
     try:
-        cert.verify_directly_issued_by(root_cert)
-        r.append(("Certificate signature verifies with root CA public key", True, "chain of trust OK"))
+        cert.verify_directly_issued_by(sub_cert)
+        sub_cert.verify_directly_issued_by(root_cert)
+        r.append(("Chain verifies: leaf <- subordinate CA <- root CA", True, "chain of trust OK"))
     except Exception as exc:  # noqa: BLE001
-        r.append(("Certificate signature verifies with root CA public key", False, str(exc)))
+        r.append(("Chain verifies: leaf <- subordinate CA <- root CA", False, str(exc)))
     sans = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-    ok_san = HOST in sans.get_values_for_type(x509.DNSName) and ipaddress.ip_address("127.0.0.1") in sans.get_values_for_type(x509.IPAddress)
-    r.append(("SAN contains DNS:localhost and IP:127.0.0.1 (RFC 6125)", ok_san, ""))
+    dns_names = sans.get_values_for_type(x509.DNSName)
+    ok_san = HOST in dns_names and "localhost" in dns_names and ipaddress.ip_address("127.0.0.1") in sans.get_values_for_type(x509.IPAddress)
+    r.append((f"SAN contains DNS:{HOST}, DNS:localhost, IP:127.0.0.1 (RFC 6125)", ok_san, ", ".join(dns_names)))
     eku = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
     r.append(("Extended Key Usage = serverAuth", ExtendedKeyUsageOID.SERVER_AUTH in eku, ""))
     bc = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
@@ -158,9 +214,10 @@ def validate_cert_files() -> list[Result]:
     bad = []
     for line in FILES["manifest"].read_text().splitlines():
         digest, name = line.split("  ", 1)
-        if hashlib.sha256((WT / name).read_bytes()).hexdigest() != digest:
+        if hashlib.sha256((FILES["crt"].parent / name).read_bytes()).hexdigest() != digest:
             bad.append(name)
     r.append(("SHA-256 manifest integrity", not bad, f"changed: {', '.join(bad)}" if bad else "all files unchanged"))
+    r.append(("CA keys are not in the leaf folder", not any(FILES["crt"].parent.glob("*ca*.key")), "root/sub CA stay in generated\\ca"))
     return r
 
 
@@ -280,11 +337,11 @@ def run_web_tests(port: int = PORT, keylog: Path | None = None) -> list[Result]:
         trusted.keylog_filename = str(keylog)
     try:
         status, body, ver = _get("/", trusted, port=port)
-        r.append(("HTTPS handshake verified against root CA (hostname localhost)", True, ver))
+        r.append((f"HTTPS handshake verified: chain to root CA, hostname {HOST}", True, ver))
         r.append(("Web page returns 200 with success message", status == 200 and SUCCESS_TEXT in body, f"HTTP {status}"))
         r.append(("TLS 1.2 or 1.3 negotiated", ver in ("TLSv1.2", "TLSv1.3"), ver))
     except Exception as exc:  # noqa: BLE001
-        r.append(("HTTPS handshake verified against root CA (hostname localhost)", False,
+        r.append((f"HTTPS handshake verified: chain to root CA, hostname {HOST}", False,
                   f"{exc} - is the server running? (click '6. Start HTTPS Web Server')"))
         return r
 
@@ -426,3 +483,6 @@ def open_in_wireshark(pcap: Path, keylog: Path) -> None:
     import subprocess
     subprocess.Popen([str(WIRESHARK_DIR / "Wireshark.exe"), "-o", f"tls.keylog_file:{keylog}",
                       "-Y", "tls.handshake.type or tls.alert_message or http", "-r", str(pcap)])
+
+
+_load_initial()

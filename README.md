@@ -38,6 +38,15 @@ against standards before anything is generated.
 3. In Ubuntu: `bash /mnt/c/Spiffe_Spire/scripts/setup-tools.sh` (asks for your Linux password).
 4. In PowerShell: `wsl --shutdown`, then reopen Ubuntu once.
 
+## Folder layout
+| Folder | Contents | Protection |
+|---|---|---|
+| `generated\ca\` | Root CA + subordinate (issuing) CA certificates and keys, CA chain | Windows ACL: only your account + SYSTEM (inheritance removed) |
+| `generated\certificates\<CN>_<date-time>\` | One folder per issued leaf certificate: key, CSR, certificate, chain, API token, manifest | Never overwritten; pick the active one in the GUI |
+| `generated\k8s\` | SPIRE + demo Kubernetes manifests | |
+
+Leaf certificates are signed by the **subordinate CA** (pathlen 0), which is signed by the **root CA**; SPIRE uses the root as its upstream authority.
+
 ## Use
 The GUI has three panels: **A. SPIRE workload identity on Kubernetes (steps 1-3)** - step 1 creates the root CA and SPIRE issues automatic 1-hour identities; **B. Web-server certificate on Windows (steps 4-7)** - the same root CA issues one server certificate that is installed on an HTTPS server and tested; **Tools** - Calltrace, decoder, browser, token. Hover over any button for an explanation.
 
@@ -50,7 +59,7 @@ The GUI has three panels: **A. SPIRE workload identity on Kubernetes (steps 1-3)
 ### Certificate files, HTTPS integration and API token (Windows only, no Kubernetes)
 6. **4. Issue Server Certificate** – server private key, CSR, server certificate signed by your root CA
    (SAN `localhost` / `127.0.0.1`, serverAuth, ≤397 days), full chain, a 256-bit API bearer token and a SHA-256 manifest
-   in `generated/webtest/`.
+   in a NEW folder `generated\certificates\<common-name>_<date-time>\` (never overwritten).
 7. **5. Check Server Certificate** – 13 checks: CSR signature, key/CSR/certificate match, chain signature to the root,
    SAN, EKU, CA=FALSE, key strength (NIST SP 800-131A), lifetime, SHA-2, manifest integrity.
 8. **6. Start HTTPS Web Server** – `https://localhost:9443/` (TLS 1.2+, local only) shows a
@@ -60,7 +69,7 @@ The GUI has three panels: **A. SPIRE workload identity on Kubernetes (steps 1-3)
    if one is not already open) and runs 8 checks: verified handshake (trusting only the lab root), page content,
    API with valid token (200), no token (401), wrong token (401), untrusted client rejected, TLS 1.1 refused.
 10. **Copy API Token** / **Open Web Page in Browser** – try it yourself:
-    `curl.exe --ssl-no-revoke --cacert C:\Spiffe_Spire\generated\upstream-ca.crt -H "Authorization: Bearer <token>" https://localhost:9443/api/status`
+    `curl.exe --ssl-no-revoke --cacert C:\Spiffe_Spire\generated\ca\upstream-ca.crt -H "Authorization: Bearer <token>" https://localhost:9443/api/status`
     (the browser warns about the certificate because the lab root CA is private and not in the Windows trust store).
 11. **Calltrace (Wireshark)** – opens **Wireshark** (as administrator – approve the UAC prompt, because Npcap is restricted
     to administrators) capturing live on the Npcap loopback adapter (`tcp port 9443`) with a TLS key log, then runs
