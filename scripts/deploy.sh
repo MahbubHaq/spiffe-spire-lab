@@ -1,7 +1,11 @@
 #!/bin/bash
+# Copyright (c) 2026 Mohammad Haq. All rights reserved.
+# EDUCATIONAL USE ONLY - NOT FOR REDISTRIBUTION. No license granted; not for production use.
+# Provided AS IS without warranty. See DISCLAIMER.md and COPYRIGHT.md.
 # Create a kind cluster, deploy SPIRE (server + agent) chained to the generated
 # upstream root CA, register workloads, and start the mTLS demo services.
 # Norton HTTPS scanning must be OFF (image and release downloads).
+source "$(dirname "${BASH_SOURCE[0]}")/disclaimer.sh"
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source generated/lab.env

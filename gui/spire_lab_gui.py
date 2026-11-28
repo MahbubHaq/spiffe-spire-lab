@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Mohammad Haq. All rights reserved.
+# EDUCATIONAL USE ONLY - NOT FOR REDISTRIBUTION. No license granted; not for production use.
+# Provided AS IS without warranty. See DISCLAIMER.md and COPYRIGHT.md.
 """SPIFFE/SPIRE Lab - desktop form.
 
 Collects the PKI and SPIFFE settings, validates them against standards
@@ -9,12 +12,15 @@ Run:  C:\\Spiffe_Spire\\run_gui.bat
 from __future__ import annotations
 
 import queue
+import ssl
 import subprocess
 import threading
 import tkinter as tk
+import webbrowser
 from tkinter import messagebox, ttk
 
 import generator as g
+import webtest as wt
 
 WSL_DISTRO = "Ubuntu"
 WSL_PROJECT = "/mnt/c/Spiffe_Spire"
@@ -24,13 +30,30 @@ class LabGui(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("SPIFFE/SPIRE Workload Identity Lab")
-        self.geometry("980x780")
+        self.geometry("1080x840")
         self.minsize(900, 700)
         self.vars: dict[str, tk.Variable] = {}
         self.out_q: queue.Queue[str] = queue.Queue()
         self.running = False
         self._build()
         self.after(100, self._drain_output)
+        self.after(200, self._require_disclaimer)
+
+    def _require_disclaimer(self) -> None:
+        """Every run: the user must accept the educational-use terms or the app closes."""
+        accepted = messagebox.askokcancel(
+            "Educational Use Only",
+            "Copyright (c) 2026 Mohammad Haq. All rights reserved.\n\n"
+            "This lab is provided for EDUCATIONAL PURPOSES ONLY.\n"
+            "It is NOT for redistribution, republication or sale, and NOT for production use.\n"
+            "No license is granted. Provided AS IS, without warranty.\n\n"
+            "See DISCLAIMER.md and COPYRIGHT.md.\n\n"
+            "Click OK to accept these terms, or Cancel to exit.",
+            icon="warning")
+        if not accepted:
+            self.destroy()
+            return
+        self.write("Educational use only - not for redistribution. Terms accepted.\n", "warn")
 
     # ------------------------------------------------------------------ layout
     def _build(self) -> None:
@@ -103,6 +126,23 @@ class LabGui(tk.Tk):
             self.btns.append(b)
         self.status = ttk.Label(buttons, text="Ready", foreground="gray")
         self.status.pack(side="right")
+
+        # --- Certificate files, HTTPS integration and API token tests (Windows, no Kubernetes) ---
+        cert_row = ttk.LabelFrame(root, text="Certificate files: generate -> validate -> integrate (HTTPS) -> test (TLS + API token)",
+                                  padding=6)
+        cert_row.pack(fill="x", pady=(0, 8))
+        self.web = wt.WebServer(log_sink=self.out_q.put)
+        for text, cmd in (("4. Generate Cert Files", self.on_cert_generate),
+                          ("5. Validate Cert Files", self.on_cert_validate),
+                          ("6. Start HTTPS Server", self.on_web_toggle),
+                          ("7. Test HTTPS + API Token", self.on_web_test),
+                          ("Open in Browser", self.on_open_browser),
+                          ("Copy API Token", self.on_copy_token)):
+            b = ttk.Button(cert_row, text=text, command=cmd)
+            b.pack(side="left", padx=4)
+            self.btns.append(b)
+            if text.startswith("6."):
+                self.web_btn = b
 
         self.log = tk.Text(root, height=18, font=("Consolas", 9), wrap="word", bg="#111", fg="#ddd",
                            insertbackground="#ddd")
@@ -185,6 +225,83 @@ class LabGui(tk.Tk):
         except queue.Empty:
             pass
         self.after(100, self._drain_output)
+
+    # ------------------------------------------------------------ certificate files / HTTPS / API
+    def _results(self, title: str, results) -> None:
+        self.write(f"=== {title} ===\n", "head")
+        for name, ok, detail in results:
+            self.write(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else "") + "\n",
+                       "pass" if ok else "fail")
+        failed = sum(1 for _, ok, _ in results if not ok)
+        self.write(("ALL CHECKS PASSED\n" if not failed else f"{failed} CHECK(S) FAILED\n"), "pass" if not failed else "fail")
+        self.status.config(text=f"{title}: {'PASS' if not failed else 'FAIL'}", foreground="green" if not failed else "red")
+
+    def on_cert_generate(self) -> None:
+        try:
+            key_type = self.vars["svid_key_type"].get()
+            lines = wt.generate_cert_files(key_type=key_type)
+        except (FileNotFoundError, ValueError) as exc:
+            messagebox.showerror("Cannot generate", str(exc))
+            return
+        if self.web.running:  # restart so the server uses the new certificate
+            self.web.stop()
+            self.web_btn.config(text="6. Start HTTPS Server")
+            lines.append("HTTPS server stopped - start it again to use the new certificate")
+        self.write("=== Generate Cert Files ===\n", "head")
+        for line in lines:
+            self.write(line + "\n", None)
+        self.write("API bearer token created (use 'Copy API Token'); only its SHA-256 hash is used by the server.\n", "warn")
+        self.on_cert_validate()
+
+    def on_cert_validate(self) -> None:
+        try:
+            self._results("Validate Cert Files", wt.validate_cert_files())
+        except FileNotFoundError as exc:
+            messagebox.showerror("Cannot validate", str(exc))
+
+    def on_web_toggle(self) -> None:
+        try:
+            if self.web.running:
+                msg = self.web.stop()
+                self.web_btn.config(text="6. Start HTTPS Server")
+            else:
+                msg = self.web.start()
+                self.web_btn.config(text="6. Stop HTTPS Server")
+        except (FileNotFoundError, OSError, ssl.SSLError) as exc:
+            messagebox.showerror("HTTPS server", str(exc))
+            return
+        self.write(msg + "\n", "pass")
+
+    def on_web_test(self) -> None:
+        if not self.web.running:
+            messagebox.showinfo("Start the server", "Click '6. Start HTTPS Server' first.")
+            return
+
+        def worker() -> None:
+            results = wt.run_web_tests()
+            self.after(0, lambda: self._results("Test HTTPS + API Token", results))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_open_browser(self) -> None:
+        if not self.web.running:
+            messagebox.showinfo("Start the server", "Click '6. Start HTTPS Server' first.")
+            return
+        self.write("Opening https://localhost:9443/ - your browser will warn that the certificate is not trusted, because "
+                   "the lab root CA is private (not in Windows' trust store). The test in step 7 trusts the lab root CA and "
+                   "verifies the connection fully.\n", "warn")
+        webbrowser.open(f"https://{wt.HOST}:{wt.PORT}/")
+
+    def on_copy_token(self) -> None:
+        token = wt.read_token()
+        if not token:
+            messagebox.showinfo("No token", "Click '4. Generate Cert Files' first.")
+            return
+        self.clipboard_clear()
+        self.clipboard_append(token)
+        self.write("API token copied to clipboard. Test from PowerShell:\n"
+                   "  curl.exe --ssl-no-revoke --cacert C:\\Spiffe_Spire\\generated\\upstream-ca.crt "
+                   "-H \"Authorization: Bearer <paste token>\" https://localhost:9443/api/status\n", None)
 
     def write(self, text: str, tag: str | None) -> None:
         self.log.insert("end", text, tag or ())

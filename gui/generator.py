@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Mohammad Haq. All rights reserved.
+# EDUCATIONAL USE ONLY - NOT FOR REDISTRIBUTION. No license granted; not for production use.
+# Provided AS IS without warranty. See DISCLAIMER.md and COPYRIGHT.md.
 """Validate SPIFFE/SPIRE lab settings against standards and generate everything
 needed to deploy: upstream CA (root) key + certificate, SPIRE server/agent
 configuration, Kubernetes manifests, registration settings and a compliance report.

@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Mohammad Haq. All rights reserved.
+# EDUCATIONAL USE ONLY - NOT FOR REDISTRIBUTION. No license granted; not for production use.
+# Provided AS IS without warranty. See DISCLAIMER.md and COPYRIGHT.md.
 """mTLS client that authenticates the server by SPIFFE ID.
 
 Every 10 s: presents its own SVID, verifies the server chains to the trust

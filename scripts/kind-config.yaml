@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Mohammad Haq. All rights reserved.
+# EDUCATIONAL USE ONLY - NOT FOR REDISTRIBUTION. No license granted; not for production use.
+# Provided AS IS without warranty. See DISCLAIMER.md and COPYRIGHT.md.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 name: spire

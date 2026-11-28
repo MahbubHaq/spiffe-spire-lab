@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Mohammad Haq. All rights reserved.
+# EDUCATIONAL USE ONLY - NOT FOR REDISTRIBUTION. No license granted; not for production use.
+# Provided AS IS without warranty. See DISCLAIMER.md and COPYRIGHT.md.
 """mTLS server that authenticates clients by SPIFFE ID (X.509-SVID URI SAN).
 
 - Presents its own SVID (written to /certs by the svid-fetcher sidecar)

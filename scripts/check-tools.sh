@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) 2026 Mohammad Haq. All rights reserved.
+# EDUCATIONAL USE ONLY - NOT FOR REDISTRIBUTION. No license granted; not for production use.
+# Provided AS IS without warranty. See DISCLAIMER.md and COPYRIGHT.md.
 # Quick check that the lab prerequisites are installed and working.
 for t in docker kind kubectl openssl; do
   if command -v "$t" >/dev/null; then echo "PASS  $t: $(command -v "$t")"; else echo "FAIL  $t missing"; fi

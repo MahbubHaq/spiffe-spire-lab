@@ -1,7 +1,8 @@
 # SPIFFE/SPIRE Workload Identity Lab
 
-> **© 2026 Mohammad Haq. All rights reserved.** Published for viewing and evaluation only.
-> No license is granted to copy, download for reuse, modify or redistribute this code. See [COPYRIGHT.md](COPYRIGHT.md).
+> ⚠️ **EDUCATIONAL USE ONLY – NOT FOR REDISTRIBUTION.** © 2026 Mohammad Haq. All rights reserved.
+> No license is granted to redistribute, republish or reuse this code. Not for production use; provided as-is
+> with no warranty. Read [DISCLAIMER.md](DISCLAIMER.md) and [COPYRIGHT.md](COPYRIGHT.md) before using.
 
 A local, free lab that issues cryptographic workload identities with **SPIRE** and uses them for
 **mutual TLS (mTLS)** between services, with a desktop form that validates every PKI setting
@@ -43,6 +44,21 @@ against standards before anything is generated.
 3. **2. Deploy to kind (WSL)** (first run downloads images; about 3–5 minutes).
 4. Wait ~40 seconds → **3. Run Tests** (16 PASS/FAIL checks).
 5. **Destroy Cluster** when finished. **Turn Norton HTTPS scanning back ON.**
+
+### Certificate files, HTTPS integration and API token (Windows only, no Kubernetes)
+6. **4. Generate Cert Files** – server private key, CSR, server certificate signed by your root CA
+   (SAN `localhost` / `127.0.0.1`, serverAuth, ≤397 days), full chain, a 256-bit API bearer token and a SHA-256 manifest
+   in `generated/webtest/`.
+7. **5. Validate Cert Files** – 13 checks: CSR signature, key/CSR/certificate match, chain signature to the root,
+   SAN, EKU, CA=FALSE, key strength (NIST SP 800-131A), lifetime, SHA-2, manifest integrity.
+8. **6. Start HTTPS Server** – `https://localhost:9443/` (TLS 1.2+, local only) shows a
+   **"TLS encryption successful – certificate files integrated successfully"** page with the negotiated TLS
+   version, cipher and certificate details. `/api/status` requires `Authorization: Bearer <token>`.
+9. **7. Test HTTPS + API Token** – 8 checks: verified handshake (trusting only the lab root), page content,
+   API with valid token (200), no token (401), wrong token (401), untrusted client rejected, TLS 1.1 refused.
+10. **Copy API Token** / **Open in Browser** – try it yourself:
+    `curl.exe --ssl-no-revoke --cacert C:\Spiffe_Spire\generated\upstream-ca.crt -H "Authorization: Bearer <token>" https://localhost:9443/api/status`
+    (the browser warns about the certificate because the lab root CA is private and not in the Windows trust store).
 
 Command-line equivalent (Ubuntu): `bash scripts/deploy.sh`, `bash scripts/test.sh`, `bash scripts/destroy.sh`.
 

@@ -1,8 +1,12 @@
 #!/bin/bash
+# Copyright (c) 2026 Mohammad Haq. All rights reserved.
+# EDUCATIONAL USE ONLY - NOT FOR REDISTRIBUTION. No license granted; not for production use.
+# Provided AS IS without warranty. See DISCLAIMER.md and COPYRIGHT.md.
 # One-time setup inside WSL Ubuntu: Docker Engine, kind, kubectl.
 # Run in an Ubuntu terminal (it asks for YOUR Linux password for sudo):
 #     bash /mnt/c/Spiffe_Spire/scripts/setup-tools.sh
 # Norton HTTPS scanning must be OFF while this runs.
+source "$(dirname "${BASH_SOURCE[0]}")/disclaimer.sh"
 set -euo pipefail
 
 KIND_VERSION="v0.27.0"

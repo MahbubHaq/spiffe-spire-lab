@@ -1,6 +1,10 @@
 #!/bin/bash
+# Copyright (c) 2026 Mohammad Haq. All rights reserved.
+# EDUCATIONAL USE ONLY - NOT FOR REDISTRIBUTION. No license granted; not for production use.
+# Provided AS IS without warranty. See DISCLAIMER.md and COPYRIGHT.md.
 # Validate the SPIFFE/SPIRE deployment. Prints PASS/FAIL per check; exit 1 on any failure.
-set -uo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/disclaimer.sh"
+set -u   # no pipefail: 'cmd | grep -q' would fail when grep exits early
 cd "$(dirname "$0")/.."
 source generated/lab.env
 kubectl config use-context kind-spire >/dev/null 2>&1

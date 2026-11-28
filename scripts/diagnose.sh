@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) 2026 Mohammad Haq. All rights reserved.
+# EDUCATIONAL USE ONLY - NOT FOR REDISTRIBUTION. No license granted; not for production use.
+# Provided AS IS without warranty. See DISCLAIMER.md and COPYRIGHT.md.
 # Show cluster state and logs for troubleshooting.
 cd "$(dirname "$0")/.."
 echo "== context =="; kubectl config current-context
