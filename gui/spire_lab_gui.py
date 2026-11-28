@@ -18,7 +18,7 @@ import threading
 import tkinter as tk
 import webbrowser
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import decoder as dc
 import generator as g
@@ -165,6 +165,10 @@ class LabGui(tk.Tk):
               (("1a. Create CA Key + CSR", self.on_create_csr,
                 "Checks the form against the standards and creates the subordinate CA private key + CSR in the protected "
                 "generated\\ca folder. Send generated\\ca\\sub-ca.csr to your external/enterprise CA for signing."),
+               ("Sign with ADCS-Sandbox CA", self.on_adcs_sandbox_sign,
+                "Lab stand-in for your enterprise CA: an isolated AD CS-style offline root CA in WSL Ubuntu "
+                "(~/adcs-sandbox, outside this project) signs sub-ca.csr as a subordinate CA (pathlen 1), exports the "
+                "signed certificate + root to %USERPROFILE%\\ADCS-Sandbox\\export, then runs 1b Import automatically."),
                ("1b. Import Signed CA", self.on_import_ca,
                 "Import the signed subordinate CA certificate and its chain up to the external root. Rejected if it is "
                 "self-signed, does not match the 1a key, is not a CA, or the chain does not verify."),
@@ -177,6 +181,9 @@ class LabGui(tk.Tk):
                ("3. Test SPIRE + mTLS", lambda: self.run_wsl("scripts/test.sh"),
                 "16 checks: SPIRE healthy, automatic 1-hour SVIDs issued and chained to your root, mTLS OK, "
                 "intruder denied (403), rogue workload gets no identity."),
+               ("Unlock CA (replace)", self.on_unlock_ca,
+                "The CA is set up ONCE and then locked so the same root and subordinate CA are reused. Unlock only to "
+                "deliberately replace them (you must type REPLACE CA)."),
                ("Delete Kubernetes Cluster", lambda: self.run_wsl("scripts/destroy.sh"),
                 "Deletes the Kubernetes cluster and all SPIRE identities. Your CA files are kept.")))
 
@@ -230,6 +237,12 @@ class LabGui(tk.Tk):
         self.status = ttk.Label(tools, text="Ready", foreground="gray")
         self.status.pack(side="right")
 
+        self.ca_label = tk.Label(root, font=("Segoe UI", 9, "bold"), anchor="w", justify="left")
+        self.ca_label.pack(fill="x", pady=(4, 2))
+        self.ca_btns = [b for b in self.btns if b.cget("text").startswith(("1a.", "Sign with ADCS", "1b."))]
+        self.unlock_btn = next(b for b in self.btns if b.cget("text").startswith("Unlock CA"))
+        self.refresh_ca_lock()
+
         self.log = tk.Text(root, height=18, font=("Consolas", 9), wrap="word", bg="#111", fg="#ddd",
                            insertbackground="#ddd")
         self.log.pack(fill="both", expand=True)
@@ -270,9 +283,71 @@ class LabGui(tk.Tk):
             return
         self.write(f"PASS  Subordinate CA key + CSR created (no certificate was generated):\n  {csr}\n"
                    "NEXT: send sub-ca.csr to your external / enterprise CA (it must issue a CA certificate with "
-                   "basicConstraints CA=TRUE, pathlen 0, keyCertSign), then click '1b. Import Signed CA' with the signed "
+                   "basicConstraints CA=TRUE, pathlen 1 (SPIRE adds its own intermediate CA below it), keyCertSign), then click '1b. Import Signed CA' with the signed "
                    "certificate and the chain up to the root.\n", "pass")
         self.status.config(text="CSR ready - get it signed, then 1b", foreground="green")
+
+    def refresh_ca_lock(self) -> None:
+        """Grey out the one-time CA setup buttons once the CA is imported and locked."""
+        locked = g.ca_locked()
+        for b in self.ca_btns:
+            b.state(["disabled"] if locked else ["!disabled"])
+        self.unlock_btn.state(["!disabled"] if locked else ["disabled"])
+        if locked:
+            self.ca_label.config(text="\U0001F512 CA LOCKED - set up once, reused for every deployment and certificate: "
+                                      + g.ca_lock_info(), fg="#1b7f3b")
+        else:
+            self.ca_label.config(text="CA not set up yet: 1a -> Sign with ADCS-Sandbox CA (or your enterprise CA) -> 1b. "
+                                      "This is done once; the CA is then locked.", fg="#b36b00")
+
+    def on_unlock_ca(self) -> None:
+        answer = simpledialog.askstring(
+            "Unlock CA", "The CA is locked so the same root and subordinate CA are reused.\n"
+            "Unlocking allows 1a / ADCS-Sandbox signing / 1b to REPLACE them; all SPIRE identities and server "
+            "certificates must then be re-issued.\n\nType  REPLACE CA  to unlock:", parent=self)
+        if answer is None:
+            return
+        if g.unlock_ca(answer):
+            self.write("CA UNLOCKED - 1a / Sign / 1b are enabled. It locks again after the next successful import.\n", "warn")
+        else:
+            messagebox.showinfo("Still locked", "The phrase did not match - the CA stays locked.")
+        self.refresh_ca_lock()
+
+    def on_adcs_sandbox_sign(self) -> None:
+        """Sign sub-ca.csr with the isolated ADCS-Sandbox root CA in WSL, then import it (1b)."""
+        if g.ca_locked():
+            messagebox.showinfo("CA locked", "The CA is already set up and locked - it is reused, not re-signed.")
+            return
+        if not g.CA_FILES["csr"].exists():
+            messagebox.showinfo("Create the CSR first", "Click '1a. Create CA Key + CSR' first.")
+            return
+        export = Path.home() / "ADCS-Sandbox" / "export"
+        to_wsl = lambda p: "/mnt/" + p.drive[0].lower() + p.as_posix()[2:]  # noqa: E731 - C:\x -> /mnt/c/x
+        script = to_wsl(g.PROJECT_DIR / "scripts" / "adcs-sandbox-sign.sh")
+        cmd = ["wsl", "-d", WSL_DISTRO, "--", "bash", script, to_wsl(g.CA_FILES["csr"]), to_wsl(export)]
+        self.write("=== Sign with ADCS-Sandbox CA (isolated offline root in WSL, outside this project) ===\n", "head")
+        self.status.config(text="ADCS-Sandbox: signing ...", foreground="blue")
+
+        def worker() -> None:
+            p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            out = (p.stdout + p.stderr).strip()
+            if p.returncode != 0:
+                self.after(0, lambda: (self.write(out + "\nFAIL  ADCS-Sandbox signing failed\n", "fail"),
+                                       self.status.config(text="ADCS-Sandbox signing failed", foreground="red")))
+                return
+            results = g.import_signed_ca(export / "sub-ca-signed.crt", export / "adcs-sandbox-root.crt")
+
+            def show() -> None:
+                self.write("\n".join(ln for ln in out.splitlines() if ln.startswith(("subject", "issuer", "notAfter", "    CA:", "EXPORTED", "ADCS"))) + "\n", None)
+                self._results("1b. Import Signed CA (automatic)", results)
+                self.refresh_ca_lock()
+                if all(ok for _, ok, _ in results):
+                    self.write("NEXT: click '1c. Create SPIRE Config'.\n", "pass")
+
+            self.after(0, show)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def on_import_ca(self) -> None:
         cert = filedialog.askopenfilename(parent=self, title="1b. Signed subordinate CA certificate (may include the chain)",
@@ -287,6 +362,7 @@ class LabGui(tk.Tk):
             messagebox.showerror("Import failed", str(exc))
             return
         self._results("1b. Import Signed CA", results)
+        self.refresh_ca_lock()
         if all(ok for _, ok, _ in results):
             self.write("NEXT: click '1c. Create SPIRE Config' (and steps 4-7 can now issue server certificates).\n", "pass")
 
@@ -346,6 +422,7 @@ class LabGui(tk.Tk):
                     self.running = False
                     for b in self.btns:
                         b.state(["!disabled"])
+                    self.refresh_ca_lock()
                     self.status.config(text="Done", foreground="gray")
                     continue
                 tag = "pass" if "PASS" in line else "fail" if ("FAIL" in line or "ERROR" in line) else \

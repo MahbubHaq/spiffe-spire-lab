@@ -45,13 +45,13 @@ against standards before anything is generated.
 | `generated\certificates\<CN>_<date-time>\` | One folder per issued leaf certificate: key, CSR, certificate, chain, API token, manifest | Never overwritten; pick the active one in the GUI |
 | `generated\k8s\` | SPIRE + demo Kubernetes manifests | |
 
-**Certificate policy: this lab never creates a self-signed certificate.** Step 1a creates the subordinate (issuing) CA key and CSR; an **external / enterprise CA** signs it; step 1b imports the signed certificate and verifies the chain to the external root (rejecting self-signed or mismatched certificates). Leaf certificates are signed by that subordinate CA (pathlen 0), and SPIRE uses it as its upstream authority with the external root as the trust bundle.
+**Certificate policy: this lab never creates a self-signed certificate.** Step 1a creates the subordinate (issuing) CA key and CSR; an **external / enterprise CA** signs it; step 1b imports the signed certificate and verifies the chain to the external root (rejecting self-signed or mismatched certificates). The subordinate CA is issued with **pathlen 1** (SPIRE adds its own intermediate CA below it). Leaf certificates are signed by that subordinate CA, and SPIRE uses it as its upstream authority with the external root as the trust bundle.
 
 ## Use
 The GUI has three panels: **A. Certificate authority + SPIRE workload identity (steps 1a-3)** - 1a CSR, 1b import the externally signed CA, 1c SPIRE config; SPIRE issues automatic 1-hour identities; **B. Web-server certificate on Windows (steps 4-7)** - the imported subordinate CA issues server certificates (one new folder per common name) that is installed on an HTTPS server and tested; **Tools** - Calltrace, decoder, browser, token. Hover over any button for an explanation.
 
 1. Run `C:\Spiffe_Spire\run_gui.bat`.
-2. Fill in the form → **1a. Create CA Key + CSR** (errors explain which standard failed) → send `generated\ca\sub-ca.csr` to your external/enterprise CA → **1b. Import Signed CA** (signed certificate + chain to the root) → **1c. Create SPIRE Config**.
+2. Fill in the form → **1a. Create CA Key + CSR** (errors explain which standard failed) → send `generated\ca\sub-ca.csr` to your external/enterprise CA - or click **Sign with ADCS-Sandbox CA** (an isolated AD CS-style offline root CA in WSL Ubuntu, `~/adcs-sandbox`, outside this project) - → **1b. Import Signed CA** (automatic after ADCS-Sandbox signing) → **1c. Create SPIRE Config**. After the first successful import the CA is **LOCKED**: 1a / Sign / 1b are greyed out and the same root and subordinate CA are reused for every deployment and certificate. **Unlock CA (replace)** requires typing `REPLACE CA`.
 3. **2. Deploy SPIRE (Kubernetes)** (first run downloads images; about 3–5 minutes).
 4. Wait ~40 seconds → **3. Test SPIRE + mTLS** (16 PASS/FAIL checks).
 5. **Delete Kubernetes Cluster** when finished. **Turn Norton HTTPS scanning back ON.**

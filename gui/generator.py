@@ -148,6 +148,25 @@ CA_FILES = {
 }
 
 
+CA_LOCK = CA_DIR / "CA_LOCKED"  # written after a successful import: the CA is set up once and then protected
+
+
+def ca_locked() -> bool:
+    return CA_LOCK.exists() and CA_FILES["crt"].exists()
+
+
+def ca_lock_info() -> str:
+    return CA_LOCK.read_text().strip() if CA_LOCK.exists() else ""
+
+
+def unlock_ca(confirmation: str) -> bool:
+    """Remove the CA lock only when the exact confirmation phrase is typed."""
+    if confirmation.strip() != "REPLACE CA":
+        return False
+    CA_LOCK.unlink(missing_ok=True)
+    return True
+
+
 def _subject(s: LabSettings) -> x509.Name:
     attrs = [x509.NameAttribute(NameOID.COUNTRY_NAME, s.country)]
     if s.state:
@@ -163,6 +182,10 @@ def _subject(s: LabSettings) -> x509.Name:
 
 def create_ca_csr(s: LabSettings) -> tuple[list[str], list[str], Path | None]:
     """Step 1a: validate the form, create the subordinate CA private key + CSR (no certificate is created)."""
+    if ca_locked():
+        return ["The certificate authority is already set up and LOCKED (" + ca_lock_info() + "). The same root and "
+                "subordinate CA are reused for every deployment and certificate. Use 'Unlock CA' only if you really "
+                "need to replace them."], [], None
     errors, warnings = validate(s)
     if errors:
         return errors, warnings, None
@@ -172,7 +195,7 @@ def create_ca_csr(s: LabSettings) -> tuple[list[str], list[str], Path | None]:
         ec.generate_private_key(ec.SECP256R1() if size == "P-256" else ec.SECP384R1())
     csr = (
         x509.CertificateSigningRequestBuilder().subject_name(_subject(s))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)   # may sign leaves only
+        .add_extension(x509.BasicConstraints(ca=True, path_length=1), critical=True)   # SPIRE's intermediate + leaves
         .add_extension(x509.KeyUsage(digital_signature=True, key_cert_sign=True, crl_sign=True,
                                      content_commitment=False, key_encipherment=False, data_encipherment=False,
                                      key_agreement=False, encipher_only=False, decipher_only=False), critical=True)
@@ -218,6 +241,8 @@ def import_signed_ca(cert_file: Path, chain_file: Path | None = None) -> list[tu
     cert_file may contain the subordinate CA alone or the whole chain; chain_file (optional) adds
     intermediates and the root. Nothing is written unless every check passes."""
     r: list[tuple[str, bool, str]] = []
+    if ca_locked():
+        return [("CA is not locked (import allowed only once)", False, ca_lock_info())]
     if not CA_FILES["key"].exists():
         return [("Subordinate CA key exists (run 1a first)", False, str(CA_FILES["key"]))]
     certs = _split_pem(Path(cert_file).read_bytes()) + (_split_pem(Path(chain_file).read_bytes()) if chain_file else [])
@@ -264,8 +289,10 @@ def import_signed_ca(cert_file: Path, chain_file: Path | None = None) -> list[tu
     CA_FILES["crt"].write_bytes(sub.public_bytes(pem))
     CA_FILES["chain"].write_bytes(b"".join(c.public_bytes(pem) for c in path[:-1]))  # sub + intermediates
     CA_FILES["bundle"].write_bytes(root.public_bytes(pem))                           # external trust anchor
+    CA_LOCK.write_text(f"locked {dt.datetime.now():%Y-%m-%d %H:%M} - sub CA {_fingerprint(sub)[:23]}... "
+                       f"issued by {root.subject.rfc4514_string()}\n", newline="\n")
     protect_dir(CA_DIR)
-    r.append(("Imported into protected generated\\ca (sub-ca.crt, ca-chain.pem, trust-bundle.pem)", True,
+    r.append(("Imported into protected generated\\ca (sub-ca.crt, ca-chain.pem, trust-bundle.pem) - CA now LOCKED", True,
               f"root: {root.subject.rfc4514_string()}"))
     return r
 

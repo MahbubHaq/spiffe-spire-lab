@@ -49,7 +49,9 @@ echo "== 4. Registration entries =="
 NODE_ID="spiffe://${TRUST_DOMAIN}/ns/spire/node/${CLUSTER_NAME}"
 create_entry() {  # spiffeID, then entry args
   local id="$1"; shift
-  if $S entry show -spiffeID "$id" 2>/dev/null | grep -q "Entry ID"; then
+  local existing
+  existing=$($S entry show -spiffeID "$id" 2>/dev/null || true)   # capture first: 'cmd | grep -q' + pipefail is unreliable
+  if [[ "$existing" == *"Entry ID"* ]]; then
     echo "exists: $id"
   else
     $S entry create -spiffeID "$id" "$@"
