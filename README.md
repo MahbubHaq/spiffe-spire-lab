@@ -1,5 +1,8 @@
 # SPIFFE/SPIRE Workload Identity Lab
 
+> **© 2026 Mohammad Haq. All rights reserved.** Published for viewing and evaluation only.
+> No license is granted to copy, download for reuse, modify or redistribute this code. See [COPYRIGHT.md](COPYRIGHT.md).
+
 A local, free lab that issues cryptographic workload identities with **SPIRE** and uses them for
 **mutual TLS (mTLS)** between services, with a desktop form that validates every PKI setting
 against standards before anything is generated.
