@@ -21,3 +21,6 @@ README_1st.txt
 # Local-only documents (never publish)
 MOP-*.docx
 ~$*.docx
+
+# Local MOP generator (contains the prompt history) - never publish
+docs-src/
