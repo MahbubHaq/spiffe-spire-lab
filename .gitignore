@@ -1,0 +1,16 @@
+# Generated PKI material and configs (contains the root CA private key)
+generated/
+*.key
+*.enc.pem
+
+# Downloaded binaries and build context copies
+docker/bin/
+docker/apps/
+
+# Python
+__pycache__/
+*.pyc
+
+# Personal notes (never publish)
+README_1st.txt
+*.txt

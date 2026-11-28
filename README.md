@@ -1,0 +1,59 @@
+# SPIFFE/SPIRE Workload Identity Lab
+
+A local, free lab that issues cryptographic workload identities with **SPIRE** and uses them for
+**mutual TLS (mTLS)** between services, with a desktop form that validates every PKI setting
+against standards before anything is generated.
+
+## What it demonstrates
+| Capability | Where |
+|---|---|
+| Root CA generation with standards validation (NIST SP 800-131A / 800-57, FIPS 186-5, RFC 5280) | GUI + `gui/generator.py` |
+| SPIRE Server as an intermediate CA chained to your upstream root (`UpstreamAuthority "disk"`) | `generated/k8s/spire.yaml` |
+| Node attestation (`k8s_psat`) and workload attestation (`k8s` namespace + service account) | SPIRE server/agent config |
+| Short-lived, auto-rotated X.509-SVIDs (configurable key type and TTL) | SPIRE agent + `svid-fetcher` sidecars |
+| mTLS with SPIFFE-ID authentication on both sides; authorization allow-list | `apps/mtls_server.py`, `apps/mtls_client.py` |
+| Negative tests: valid-but-unauthorized workload (403) and unregistered workload (no SVID) | `intruder`, `rogue` |
+| Post-quantum (ML-KEM / ML-DSA / SLH-DSA) readiness noted as roadmap | GUI options + `generated/report.txt` |
+
+## Architecture
+```
+ Windows                                   WSL Ubuntu -> Docker -> kind cluster "spire"
+ ┌──────────────────────┐   generates   ┌──────────────────────────────────────────────────┐
+ │ GUI form (Tkinter)   │──────────────>│ ns spire:  SPIRE Server (intermediate CA)          │
+ │ - validates inputs   │               │              ▲ signed by upstream root (Secret)    │
+ │ - root CA key/cert   │  deploy/test  │            SPIRE Agent (DaemonSet, Workload API)   │
+ │ - SPIRE + k8s files  │──────────────>│ ns demo:   mtls-server  <── mTLS ──  mtls-client   │
+ └──────────────────────┘    (wsl.exe)  │            intruder (SVID, denied 403)             │
+                                        │            rogue    (no SVID, cannot connect)      │
+                                        └──────────────────────────────────────────────────┘
+```
+
+## One-time setup
+1. Install Ubuntu for WSL (PowerShell): `wsl --install -d Ubuntu`, then open Ubuntu and create your Linux user.
+2. **Turn Norton HTTPS scanning OFF** (it breaks downloads inside Linux/Docker).
+3. In Ubuntu: `bash /mnt/c/Spiffe_Spire/scripts/setup-tools.sh` (asks for your Linux password).
+4. In PowerShell: `wsl --shutdown`, then reopen Ubuntu once.
+
+## Use
+1. Run `C:\Spiffe_Spire\run_gui.bat`.
+2. Fill in the form → **1. Validate & Generate** (errors explain which standard failed).
+3. **2. Deploy to kind (WSL)** (first run downloads images; about 3–5 minutes).
+4. Wait ~40 seconds → **3. Run Tests** (16 PASS/FAIL checks).
+5. **Destroy Cluster** when finished. **Turn Norton HTTPS scanning back ON.**
+
+Command-line equivalent (Ubuntu): `bash scripts/deploy.sh`, `bash scripts/test.sh`, `bash scripts/destroy.sh`.
+
+## Troubleshooting
+- **Everything fails / "connection refused" / pods restarted:** WSL stops Ubuntu (and Docker + the cluster)
+  a few seconds after the last command exits. The GUI keeps Ubuntu running while it is open; from the command
+  line, keep an Ubuntu window open. `test.sh` restarts a stopped cluster node automatically.
+- `bash scripts/check-tools.sh` – are docker/kind/kubectl installed and is Docker running?
+- `bash scripts/cluster-status.sh` – is the kind node container running and the API reachable?
+- `bash scripts/diagnose.sh` – pods, SPIRE health, agent attestation, entries and workload logs.
+
+## Production notes (what differs from the lab)
+- The upstream root key would live in an **HSM** (e.g. Entrust nShield / Thales Luna via PKCS#11) or a cloud
+  KMS, never on disk. The lab writes it unencrypted only so SPIRE's `disk` UpstreamAuthority can read it;
+  `generated/` is git-ignored.
+- SPIRE Server would run with a persistent datastore (PostgreSQL) and multiple replicas.
+- Kubelet verification would stay enabled (`skip_kubelet_verification = false`).
