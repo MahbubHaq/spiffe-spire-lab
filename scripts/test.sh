@@ -33,6 +33,7 @@ done
 echo "== SPIRE control plane =="
 check "SPIRE server healthy"            "$S healthcheck 2>&1 | grep -q 'Server is healthy'"
 check "SPIRE agent attested (k8s_psat)" "$S agent list 2>&1 | grep -q 'k8s_psat'"
+check "No plain-HTTP health endpoints in SPIRE (exec probes only)" "[ \$(kubectl -n spire get pods -o yaml | grep -c httpGet) -eq 0 ]"
 check "Registration entries present (node + 3 workloads)" "[ \$($S entry count 2>/dev/null | grep -oE '[0-9]+' | head -1) -ge 4 ]"
 
 echo "== Workload identity (X.509-SVID) =="
@@ -57,10 +58,10 @@ check "SVID chains to the external root (openssl verify)" \
   "kubectl -n demo exec deploy/mtls-client -c app -- sh -c 'cat /certs/svid.0.pem' | awk 'BEGIN{c=0} /BEGIN/{c++} c>1' > $TMP/inter.pem; openssl verify -CAfile generated/ca/trust-bundle.pem -untrusted $TMP/inter.pem $TMP/svid.pem 2>&1 | grep -q ': OK'"
 
 echo "== mTLS authentication and authorization =="
-check "Authorized client -> server: mTLS OK, HTTP 200" "logs mtls-client | grep -q 'RESULT status=200 client=${CLIENT_ID} server=${SERVER_ID}'"
+check "Authorized client -> server: HTTPS over mTLS, status 200" "logs mtls-client | grep -q 'RESULT status=200 client=${CLIENT_ID} server=${SERVER_ID}'"
 check "Client verified server SPIFFE ID (${SERVER_ID})" "logs mtls-client | grep -q 'server=${SERVER_ID}'"
 check "TLS 1.3 negotiated" "logs mtls-client | grep 'status=200' | tail -1 | grep -q 'tls=TLSv1.3'"
-check "Intruder has a valid SVID but is DENIED (HTTP 403)" "logs intruder | grep -q 'RESULT status=403 client=${INTRUDER_ID}'"
+check "Intruder has a valid SVID but is DENIED (HTTPS over mTLS, status 403)" "logs intruder | grep -q 'RESULT status=403 client=${INTRUDER_ID}'"
 check "Server logged the denial" "logs mtls-server | grep -q 'DENY client=${INTRUDER_ID}'"
 check "Rogue workload (no registration) gets NO SVID" "logs rogue | grep -q 'RESULT NO_SVID' && ! logs rogue | grep -q 'status=200'"
 check "Rogue sidecar could not fetch an identity" "logs rogue svid-fetcher | grep -q 'NO_SVID'"

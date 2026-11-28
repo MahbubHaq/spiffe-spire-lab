@@ -38,6 +38,9 @@ against standards before anything is generated.
 3. In Ubuntu: `bash /mnt/c/Spiffe_Spire/scripts/setup-tools.sh` (asks for your Linux password).
 4. In PowerShell: `wsl --shutdown`, then reopen Ubuntu once.
 
+## HTTPS only
+Every test connection is encrypted: the web page and API use **HTTPS (TLS 1.3)** verified against the external root, the SPIRE demo uses **mutual TLS**, a test proves **plain HTTP is refused**, and SPIRE health checks run as CLI exec probes over a local socket (**no plain-HTTP health ports**). "HTTP 200/401" in results and Wireshark refers to the HTTP messages carried *inside* the encrypted TLS connection.
+
 ## Folder layout
 | Folder | Contents | Protection |
 |---|---|---|

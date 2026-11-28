@@ -352,13 +352,6 @@ plugins {{
   }}
 }}
 
-health_checks {{
-  listener_enabled = true
-  bind_address = "0.0.0.0"
-  bind_port = "8080"
-  live_path = "/live"
-  ready_path = "/ready"
-}}
 '''
 
 
@@ -391,13 +384,6 @@ plugins {{
   }}
 }}
 
-health_checks {{
-  listener_enabled = true
-  bind_address = "0.0.0.0"
-  bind_port = "8088"
-  live_path = "/live"
-  ready_path = "/ready"
-}}
 '''
 
 
@@ -546,14 +532,15 @@ spec:
             - {{name: spire-config, mountPath: /run/spire/config, readOnly: true}}
             - {{name: spire-data, mountPath: /run/spire/data}}
             - {{name: upstream-ca, mountPath: /run/spire/upstream, readOnly: true}}
+          # No plain-HTTP health port: Kubernetes runs the SPIRE CLI health check over the local unix socket
           livenessProbe:
-            httpGet: {{path: /live, port: 8080}}
-            initialDelaySeconds: 10
+            exec: {{command: ["/opt/spire/bin/spire-server", "healthcheck"]}}
+            initialDelaySeconds: 15
             periodSeconds: 30
           readinessProbe:
-            httpGet: {{path: /ready, port: 8080}}
+            exec: {{command: ["/opt/spire/bin/spire-server", "healthcheck"]}}
             initialDelaySeconds: 5
-            periodSeconds: 5
+            periodSeconds: 10
       volumes:
         - name: spire-config
           configMap: {{name: spire-server}}
@@ -605,8 +592,8 @@ spec:
             - {{name: spire-agent-socket, mountPath: /run/spire/agent-sockets}}
             - {{name: spire-token, mountPath: /var/run/secrets/tokens}}
           livenessProbe:
-            httpGet: {{path: /live, port: 8088}}
-            initialDelaySeconds: 15
+            exec: {{command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent-sockets/spire-agent.sock"]}}
+            initialDelaySeconds: 20
             periodSeconds: 30
       volumes:
         - name: spire-config

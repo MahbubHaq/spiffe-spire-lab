@@ -343,7 +343,7 @@ def run_web_tests(port: int = PORT, keylog: Path | None = None) -> list[Result]:
     try:
         status, body, ver = _get("/", trusted, port=port)
         r.append((f"HTTPS handshake verified: chain to root CA, hostname {HOST}", True, ver))
-        r.append(("Web page returns 200 with success message", status == 200 and SUCCESS_TEXT in body, f"HTTP {status}"))
+        r.append(("HTTPS page returns 200 with success message", status == 200 and SUCCESS_TEXT in body, f"HTTPS {status}"))
         r.append(("TLS 1.2 or 1.3 negotiated", ver in ("TLSv1.2", "TLSv1.3"), ver))
     except Exception as exc:  # noqa: BLE001
         r.append((f"HTTPS handshake verified: chain to root CA, hostname {HOST}", False,
@@ -352,11 +352,11 @@ def run_web_tests(port: int = PORT, keylog: Path | None = None) -> list[Result]:
 
     status, body, _ = _get("/api/status", trusted, {"Authorization": f"Bearer {token}"}, port)
     ok = status == 200 and json.loads(body).get("status") == "ok"
-    r.append(("API call with valid token -> 200", ok, body if not ok else json.loads(body)["message"]))
+    r.append(("HTTPS API call with valid token -> 200", ok, body if not ok else json.loads(body)["message"]))
     status, _, _ = _get("/api/status", trusted, port=port)
-    r.append(("API call with NO token -> 401", status == 401, f"HTTP {status}"))
+    r.append(("HTTPS API call with NO token -> 401", status == 401, f"HTTPS {status}"))
     status, _, _ = _get("/api/status", trusted, {"Authorization": "Bearer wrong-token-123"}, port)
-    r.append(("API call with WRONG token -> 401", status == 401, f"HTTP {status}"))
+    r.append(("HTTPS API call with WRONG token -> 401", status == 401, f"HTTPS {status}"))
 
     untrusted = ssl.create_default_context()
     if keylog:
@@ -366,6 +366,17 @@ def run_web_tests(port: int = PORT, keylog: Path | None = None) -> list[Result]:
         r.append(("Client without the root CA refuses the certificate", False, "connection unexpectedly trusted"))
     except ssl.SSLCertVerificationError:
         r.append(("Client without the root CA refuses the certificate", True, "certificate verify failed (expected)"))
+
+    # Plain, unencrypted HTTP to the same port must never get an HTTP answer
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+            raw.sendall(f"GET /api/status HTTP/1.1\r\nHost: {HOST}\r\n\r\n".encode())
+            reply = raw.recv(64)
+        refused = not reply.startswith(b"HTTP/")
+        detail = "no HTTP response - TLS required" if refused else reply[:20].decode("latin-1")
+    except OSError:
+        refused, detail = True, "connection closed - TLS required"
+    r.append(("Plain HTTP (unencrypted) refused - HTTPS only", refused, detail))
 
     old = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     old.check_hostname, old.verify_mode = False, ssl.CERT_NONE
