@@ -39,28 +39,30 @@ against standards before anything is generated.
 4. In PowerShell: `wsl --shutdown`, then reopen Ubuntu once.
 
 ## Use
+The GUI has three panels: **A. SPIRE workload identity on Kubernetes (steps 1-3)** - step 1 creates the root CA and SPIRE issues automatic 1-hour identities; **B. Web-server certificate on Windows (steps 4-7)** - the same root CA issues one server certificate that is installed on an HTTPS server and tested; **Tools** - Calltrace, decoder, browser, token. Hover over any button for an explanation.
+
 1. Run `C:\Spiffe_Spire\run_gui.bat`.
-2. Fill in the form → **1. Validate & Generate** (errors explain which standard failed).
-3. **2. Deploy to kind (WSL)** (first run downloads images; about 3–5 minutes).
-4. Wait ~40 seconds → **3. Run Tests** (16 PASS/FAIL checks).
-5. **Destroy Cluster** when finished. **Turn Norton HTTPS scanning back ON.**
+2. Fill in the form → **1. Create Root CA + SPIRE Config** (errors explain which standard failed).
+3. **2. Deploy SPIRE (Kubernetes)** (first run downloads images; about 3–5 minutes).
+4. Wait ~40 seconds → **3. Test SPIRE + mTLS** (16 PASS/FAIL checks).
+5. **Delete Kubernetes Cluster** when finished. **Turn Norton HTTPS scanning back ON.**
 
 ### Certificate files, HTTPS integration and API token (Windows only, no Kubernetes)
-6. **4. Generate Cert Files** – server private key, CSR, server certificate signed by your root CA
+6. **4. Issue Server Certificate** – server private key, CSR, server certificate signed by your root CA
    (SAN `localhost` / `127.0.0.1`, serverAuth, ≤397 days), full chain, a 256-bit API bearer token and a SHA-256 manifest
    in `generated/webtest/`.
-7. **5. Validate Cert Files** – 13 checks: CSR signature, key/CSR/certificate match, chain signature to the root,
+7. **5. Check Server Certificate** – 13 checks: CSR signature, key/CSR/certificate match, chain signature to the root,
    SAN, EKU, CA=FALSE, key strength (NIST SP 800-131A), lifetime, SHA-2, manifest integrity.
-8. **6. Start HTTPS Server** – `https://localhost:9443/` (TLS 1.2+, local only) shows a
+8. **6. Start HTTPS Web Server** – `https://localhost:9443/` (TLS 1.2+, local only) shows a
    **"TLS encryption successful – certificate files integrated successfully"** page with the negotiated TLS
    version, cipher and certificate details. `/api/status` requires `Authorization: Bearer <token>`.
-9. **7. Test HTTPS + API Token** – shows the traffic in **Wireshark** (opens a live capture first, like Calltrace,
+9. **7. Test HTTPS + API Token (Wireshark)** – shows the traffic in **Wireshark** (opens a live capture first, like Calltrace,
    if one is not already open) and runs 8 checks: verified handshake (trusting only the lab root), page content,
    API with valid token (200), no token (401), wrong token (401), untrusted client rejected, TLS 1.1 refused.
-10. **Copy API Token** / **Open in Browser** – try it yourself:
+10. **Copy API Token** / **Open Web Page in Browser** – try it yourself:
     `curl.exe --ssl-no-revoke --cacert C:\Spiffe_Spire\generated\upstream-ca.crt -H "Authorization: Bearer <token>" https://localhost:9443/api/status`
     (the browser warns about the certificate because the lab root CA is private and not in the Windows trust store).
-11. **Calltrace** – opens **Wireshark** (as administrator – approve the UAC prompt, because Npcap is restricted
+11. **Calltrace (Wireshark)** – opens **Wireshark** (as administrator – approve the UAC prompt, because Npcap is restricted
     to administrators) capturing live on the Npcap loopback adapter (`tcp port 9443`) with a TLS key log, then runs
     the HTTPS + API tests. Wireshark shows the decrypted TLS 1.3 handshakes, `GET /` and `GET /api/status`
     → 200 / 401 / 401, the untrusted-client alert and the refused TLS 1.1 attempt. Requires Wireshark + Npcap

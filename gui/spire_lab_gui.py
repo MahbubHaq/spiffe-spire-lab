@@ -28,6 +28,31 @@ WSL_DISTRO = "Ubuntu"
 WSL_PROJECT = "/mnt/c/Spiffe_Spire"
 
 
+class Tooltip:
+    """Small hover tooltip explaining what a button does."""
+
+    def __init__(self, widget, text: str) -> None:
+        self.widget, self.text, self.tip = widget, text, None
+        widget.bind("<Enter>", self.show)
+        widget.bind("<Leave>", self.hide)
+
+    def show(self, _=None) -> None:
+        if self.tip:
+            return
+        x = self.widget.winfo_rootx() + 10
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        self.tip = tk.Toplevel(self.widget)
+        self.tip.wm_overrideredirect(True)
+        self.tip.wm_geometry(f"+{x}+{y}")
+        tk.Label(self.tip, text=self.text, background="#ffffe0", relief="solid", borderwidth=1,
+                 wraplength=380, justify="left", font=("Segoe UI", 9), padx=6, pady=4).pack()
+
+    def hide(self, _=None) -> None:
+        if self.tip:
+            self.tip.destroy()
+            self.tip = None
+
+
 class LabGui(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
@@ -115,38 +140,70 @@ class LabGui(tk.Tk):
         entry(13, 0, "Authorized client path*", "client_id_path", d.client_id_path)
         entry(13, 2, "Intruder path (denied)*", "intruder_id_path", d.intruder_id_path)
 
-        buttons = ttk.Frame(root)
-        buttons.pack(fill="x", pady=10)
         self.btns = []
-        for text, cmd in (("1. Validate && Generate", self.on_generate),
-                          ("2. Deploy to kind (WSL)", lambda: self.run_wsl("scripts/deploy.sh")),
-                          ("3. Run Tests", lambda: self.run_wsl("scripts/test.sh")),
-                          ("Destroy Cluster", lambda: self.run_wsl("scripts/destroy.sh")),
-                          ("Clear Log", self.clear_log)):
-            b = ttk.Button(buttons, text=text.replace("&&", "&"), command=cmd)
-            b.pack(side="left", padx=4)
-            self.btns.append(b)
-        self.status = ttk.Label(buttons, text="Ready", foreground="gray")
-        self.status.pack(side="right")
-
-        # --- Certificate files, HTTPS integration and API token tests (Windows, no Kubernetes) ---
-        cert_row = ttk.LabelFrame(root, text="Certificate files: generate -> validate -> integrate (HTTPS) -> test (TLS + API token)",
-                                  padding=6)
-        cert_row.pack(fill="x", pady=(0, 8))
         self.web = wt.WebServer(log_sink=self.out_q.put)
-        for text, cmd in (("4. Generate Cert Files", self.on_cert_generate),
-                          ("5. Validate Cert Files", self.on_cert_validate),
-                          ("6. Start HTTPS Server", self.on_web_toggle),
-                          ("7. Test HTTPS + API Token", self.on_web_test),
-                          ("Calltrace", self.on_calltrace),
-                          ("Decode Cert/CSR", self.on_decode),
-                          ("Open in Browser", self.on_open_browser),
-                          ("Copy API Token", self.on_copy_token)):
-            b = ttk.Button(cert_row, text=text, command=cmd)
-            b.pack(side="left", padx=4)
-            self.btns.append(b)
-            if text.startswith("6."):
-                self.web_btn = b
+
+        def panel(title: str, description: str, color: str, buttons) -> ttk.Frame:
+            frame = tk.LabelFrame(root, text=title, font=("Segoe UI", 10, "bold"), fg=color, padx=8, pady=4)
+            frame.pack(fill="x", pady=(6, 0))
+            ttk.Label(frame, text=description, foreground="#555", wraplength=1000, justify="left").pack(anchor="w")
+            row = ttk.Frame(frame)
+            row.pack(fill="x", pady=(4, 2))
+            for text, cmd, tip in buttons:
+                b = ttk.Button(row, text=text, command=cmd)
+                b.pack(side="left", padx=4)
+                Tooltip(b, tip)
+                self.btns.append(b)
+                if text.startswith("6."):
+                    self.web_btn = b
+            return row
+
+        panel("A.  SPIRE workload identity on Kubernetes  (steps 1-3)",
+              "Step 1 creates your ROOT CA - the top of the trust chain - plus the SPIRE settings. SPIRE then uses that "
+              "root to give each service an automatic, 1-hour certificate (SVID) inside Kubernetes, and services talk over mTLS.",
+              "#1F3864",
+              (("1. Create Root CA + SPIRE Config", self.on_generate,
+                "Checks the form against the standards, creates the ROOT CA (CA certificate + key, years of validity) "
+                "and the SPIRE/Kubernetes files. Run this first - steps 4-7 also use this root CA."),
+               ("2. Deploy SPIRE (Kubernetes)", lambda: self.run_wsl("scripts/deploy.sh"),
+                "Starts the local Kubernetes cluster in Ubuntu/WSL, deploys SPIRE Server + Agent chained to your root CA, "
+                "registers the workloads and starts the mTLS demo services."),
+               ("3. Test SPIRE + mTLS", lambda: self.run_wsl("scripts/test.sh"),
+                "16 checks: SPIRE healthy, automatic 1-hour SVIDs issued and chained to your root, mTLS OK, "
+                "intruder denied (403), rogue workload gets no identity."),
+               ("Delete Kubernetes Cluster", lambda: self.run_wsl("scripts/destroy.sh"),
+                "Deletes the Kubernetes cluster and all SPIRE identities. Your root CA files are kept.")))
+
+        panel("B.  Web-server certificate on Windows  (steps 4-7)",
+              "Uses the ROOT CA from step 1 to issue ONE server certificate, the way you request a TLS certificate at work: "
+              "private key + CSR  ->  certificate signed by the root CA (397 days)  ->  installed on an HTTPS web server  ->  tested.",
+              "#1b7f3b",
+              (("4. Issue Server Certificate", self.on_cert_generate,
+                "Creates the server private key and CSR, has your root CA sign a server certificate for localhost, "
+                "builds the chain and creates an API token. Files go to generated\\webtest."),
+               ("5. Check Server Certificate", self.on_cert_validate,
+                "13 checks on the files from step 4: key/CSR/certificate match, signed by your root, SAN, EKU, "
+                "key strength, lifetime and file integrity."),
+               ("6. Start HTTPS Web Server", self.on_web_toggle,
+                "Installs the step-4 certificate in a web server at https://localhost:9443 that shows "
+                "'TLS encryption successful' and protects /api/status with the API token."),
+               ("7. Test HTTPS + API Token (Wireshark)", self.on_web_test,
+                "8 checks (TLS handshake, page, API with valid / missing / wrong token, untrusted client, TLS 1.1) "
+                "and shows the decrypted traffic live in Wireshark (approve the UAC prompt).")))
+
+        tools = panel("Tools", "Inspect and troubleshoot - work with the files and server from the steps above.", "#555",
+                      (("Calltrace (Wireshark)", self.on_calltrace,
+                        "Opens Wireshark capturing live (as administrator) and runs the step-7 tests so you can see every "
+                        "TLS handshake and HTTP request/response decrypted."),
+                       ("Decode Cert/CSR", self.on_decode,
+                        "Shows every parameter of the root CA, server certificate, CSR or any certificate file, "
+                        "with a PASS/FAIL standards check and the OpenSSL text view."),
+                       ("Open Web Page in Browser", self.on_open_browser,
+                        "Opens https://localhost:9443 (start step 6 first). The browser warns because the lab root CA is private."),
+                       ("Copy API Token", self.on_copy_token, "Copies the step-4 API token and shows a curl.exe test command."),
+                       ("Clear Log", self.clear_log, "Clears the log below.")))
+        self.status = ttk.Label(tools, text="Ready", foreground="gray")
+        self.status.pack(side="right")
 
         self.log = tk.Text(root, height=18, font=("Consolas", 9), wrap="word", bg="#111", fg="#ddd",
                            insertbackground="#ddd")
@@ -172,7 +229,7 @@ class LabGui(tk.Tk):
             messagebox.showerror("Invalid input", str(exc))
             return
         errors, warnings, out = g.generate(s)
-        self.write("=== Validate & Generate ===\n", "head")
+        self.write("=== 1. Create Root CA + SPIRE Config ===\n", "head")
         for e in errors:
             self.write(f"[FAIL] {e}\n", "fail")
         for w in warnings:
@@ -189,7 +246,7 @@ class LabGui(tk.Tk):
         if self.running:
             return
         if script.endswith("deploy.sh") and not (g.OUT_DIR / "lab.env").exists():
-            messagebox.showwarning("Generate first", "Click 'Validate & Generate' before deploying.")
+            messagebox.showwarning("Generate first", "Click '1. Create Root CA + SPIRE Config' before deploying.")
             return
         self.running = True
         for b in self.btns:
@@ -249,9 +306,9 @@ class LabGui(tk.Tk):
             return
         if self.web.running:  # restart so the server uses the new certificate
             self.web.stop()
-            self.web_btn.config(text="6. Start HTTPS Server")
+            self.web_btn.config(text="6. Start HTTPS Web Server")
             lines.append("HTTPS server stopped - start it again to use the new certificate")
-        self.write("=== Generate Cert Files ===\n", "head")
+        self.write("=== 4. Issue Server Certificate ===\n", "head")
         for line in lines:
             self.write(line + "\n", None)
         self.write("API bearer token created (use 'Copy API Token'); only its SHA-256 hash is used by the server.\n", "warn")
@@ -259,7 +316,7 @@ class LabGui(tk.Tk):
 
     def on_cert_validate(self) -> None:
         try:
-            self._results("Validate Cert Files", wt.validate_cert_files())
+            self._results("5. Check Server Certificate", wt.validate_cert_files())
         except FileNotFoundError as exc:
             messagebox.showerror("Cannot validate", str(exc))
 
@@ -267,10 +324,10 @@ class LabGui(tk.Tk):
         try:
             if self.web.running:
                 msg = self.web.stop()
-                self.web_btn.config(text="6. Start HTTPS Server")
+                self.web_btn.config(text="6. Start HTTPS Web Server")
             else:
                 msg = self.web.start()
-                self.web_btn.config(text="6. Stop HTTPS Server")
+                self.web_btn.config(text="6. Stop HTTPS Web Server")
         except (FileNotFoundError, OSError, ssl.SSLError) as exc:
             messagebox.showerror("HTTPS server", str(exc))
             return
@@ -278,7 +335,7 @@ class LabGui(tk.Tk):
 
     def on_web_test(self) -> None:
         if not wt.FILES["chain"].exists():
-            messagebox.showinfo("Generate first", "Click '4. Generate Cert Files' first.")
+            messagebox.showinfo("Generate first", "Click '4. Issue Server Certificate' first.")
             return
         # Always show the traffic in Wireshark: reuse the live capture this lab opened, otherwise start one
         if not (getattr(self, "keylog", None) and wt.wireshark_running()) and not wt.wireshark_available():
@@ -286,7 +343,7 @@ class LabGui(tk.Tk):
             return
         if not self.web.running:
             self.write(self.web.start() + "\n", "pass")
-            self.web_btn.config(text="6. Stop HTTPS Server")
+            self.web_btn.config(text="6. Stop HTTPS Web Server")
         self.write("Sending the HTTPS + API token tests into the open Wireshark capture ...\n", None)
 
         def worker() -> None:
@@ -304,11 +361,11 @@ class LabGui(tk.Tk):
             messagebox.showerror("Wireshark not available", reason)
             return
         if not wt.FILES["chain"].exists():
-            messagebox.showinfo("Generate first", "Click '4. Generate Cert Files' first.")
+            messagebox.showinfo("Generate first", "Click '4. Issue Server Certificate' first.")
             return
         if not self.web.running:
             self.write(self.web.start() + "\n", "pass")
-            self.web_btn.config(text="6. Stop HTTPS Server")
+            self.web_btn.config(text="6. Stop HTTPS Web Server")
         self.write("=== Calltrace: live Wireshark capture of the HTTPS + API token tests (loopback, tcp port 9443) ===\n", "head")
         self.write("Approve the Windows UAC prompt so Wireshark can capture (Npcap is restricted to administrators).\n", "warn")
         try:
@@ -336,7 +393,7 @@ class LabGui(tk.Tk):
         self.write("In Wireshark you should now see, for each test: Client Hello -> Server Hello, Certificate, Finished "
                    "(TLS 1.3, decrypted with the session keys) -> GET / or GET /api/status -> HTTP 200 OK / 401 Unauthorized, "
                    "plus a TLS alert for the untrusted client and the refused TLS 1.1 attempt.\n"
-                   "Click '7. Test HTTPS + API Token' again to send more traffic into the same live trace. "
+                   "Click '7. Test HTTPS + API Token (Wireshark)' again to send more traffic into the same live trace. "
                    "In Wireshark use File > Save As to keep the capture.\n"
                    f"TLS session key log (lab only): {self.keylog}\n", None)
 
@@ -426,7 +483,7 @@ class LabGui(tk.Tk):
 
     def on_open_browser(self) -> None:
         if not self.web.running:
-            messagebox.showinfo("Start the server", "Click '6. Start HTTPS Server' first.")
+            messagebox.showinfo("Start the server", "Click '6. Start HTTPS Web Server' first.")
             return
         self.write("Opening https://localhost:9443/ - your browser will warn that the certificate is not trusted, because "
                    "the lab root CA is private (not in Windows' trust store). The test in step 7 trusts the lab root CA and "
@@ -436,7 +493,7 @@ class LabGui(tk.Tk):
     def on_copy_token(self) -> None:
         token = wt.read_token()
         if not token:
-            messagebox.showinfo("No token", "Click '4. Generate Cert Files' first.")
+            messagebox.showinfo("No token", "Click '4. Issue Server Certificate' first.")
             return
         self.clipboard_clear()
         self.clipboard_append(token)

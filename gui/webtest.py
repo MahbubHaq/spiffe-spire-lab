@@ -51,7 +51,7 @@ Result = tuple[str, bool, str]  # (check name, passed, detail)
 
 def _load_root():
     if not (ROOT_CRT.exists() and ROOT_KEY.exists()):
-        raise FileNotFoundError("Root CA not found - click '1. Validate & Generate' first.")
+        raise FileNotFoundError("Root CA not found - click '1. Create Root CA + SPIRE Config' first.")
     root_cert = x509.load_pem_x509_certificate(ROOT_CRT.read_bytes())
     root_key = serialization.load_pem_private_key(ROOT_KEY.read_bytes(), password=None)
     return root_cert, root_key
@@ -236,7 +236,7 @@ class WebServer:
         if self.running:
             return f"Already running at https://{HOST}:{port}/"
         if not FILES["chain"].exists():
-            raise FileNotFoundError("Certificate files not found - click '4. Generate Cert Files' first.")
+            raise FileNotFoundError("Certificate files not found - click '4. Issue Server Certificate' first.")
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(FILES["chain"], FILES["key"])
@@ -285,7 +285,7 @@ def run_web_tests(port: int = PORT, keylog: Path | None = None) -> list[Result]:
         r.append(("TLS 1.2 or 1.3 negotiated", ver in ("TLSv1.2", "TLSv1.3"), ver))
     except Exception as exc:  # noqa: BLE001
         r.append(("HTTPS handshake verified against root CA (hostname localhost)", False,
-                  f"{exc} - is the server running? (click '6. Start HTTPS Server')"))
+                  f"{exc} - is the server running? (click '6. Start HTTPS Web Server')"))
         return r
 
     status, body, _ = _get("/api/status", trusted, {"Authorization": f"Bearer {token}"}, port)
