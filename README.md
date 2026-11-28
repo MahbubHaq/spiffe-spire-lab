@@ -54,7 +54,8 @@ against standards before anything is generated.
 8. **6. Start HTTPS Server** – `https://localhost:9443/` (TLS 1.2+, local only) shows a
    **"TLS encryption successful – certificate files integrated successfully"** page with the negotiated TLS
    version, cipher and certificate details. `/api/status` requires `Authorization: Bearer <token>`.
-9. **7. Test HTTPS + API Token** – 8 checks: verified handshake (trusting only the lab root), page content,
+9. **7. Test HTTPS + API Token** – shows the traffic in **Wireshark** (opens a live capture first, like Calltrace,
+   if one is not already open) and runs 8 checks: verified handshake (trusting only the lab root), page content,
    API with valid token (200), no token (401), wrong token (401), untrusted client rejected, TLS 1.1 refused.
 10. **Copy API Token** / **Open in Browser** – try it yourself:
     `curl.exe --ssl-no-revoke --cacert C:\Spiffe_Spire\generated\upstream-ca.crt -H "Authorization: Bearer <token>" https://localhost:9443/api/status`

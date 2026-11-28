@@ -390,6 +390,14 @@ def calltrace(port: int = PORT, capture_seconds: int = 7) -> dict:
 TRACE_FILTER = "tls.handshake.type or tls.alert_message or http"
 
 
+def wireshark_running() -> bool:
+    """True if a Wireshark window is open (elevated processes are visible to tasklist)."""
+    import subprocess
+    p = subprocess.run(["tasklist", "/FI", "IMAGENAME eq Wireshark.exe", "/NH"], capture_output=True, text=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return "Wireshark.exe" in p.stdout
+
+
 def start_wireshark_live(port: int = PORT) -> tuple[Path, bool]:
     """Open Wireshark capturing live on the loopback adapter (tcp port <port>) with TLS decryption.
 

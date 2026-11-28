@@ -277,14 +277,23 @@ class LabGui(tk.Tk):
         self.write(msg + "\n", "pass")
 
     def on_web_test(self) -> None:
-        if not self.web.running:
-            messagebox.showinfo("Start the server", "Click '6. Start HTTPS Server' first.")
+        if not wt.FILES["chain"].exists():
+            messagebox.showinfo("Generate first", "Click '4. Generate Cert Files' first.")
             return
+        # Always show the traffic in Wireshark: reuse the live capture this lab opened, otherwise start one
+        if not (getattr(self, "keylog", None) and wt.wireshark_running()) and not wt.wireshark_available():
+            self.on_calltrace()  # opens Wireshark live (UAC), then runs these same tests
+            return
+        if not self.web.running:
+            self.write(self.web.start() + "\n", "pass")
+            self.web_btn.config(text="6. Stop HTTPS Server")
+        self.write("Sending the HTTPS + API token tests into the open Wireshark capture ...\n", None)
 
         def worker() -> None:
             # if a live Calltrace is open, keep logging TLS keys so Wireshark can decrypt this traffic too
             results = wt.run_web_tests(keylog=getattr(self, "keylog", None))
-            self.after(0, lambda: self._results("Test HTTPS + API Token", results))
+            self.after(0, lambda: (self._results("Test HTTPS + API Token", results),
+                                   self.write("See the Wireshark window for the decrypted trace of these tests.\n", "warn")))
 
         threading.Thread(target=worker, daemon=True).start()
 
